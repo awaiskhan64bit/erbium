@@ -35,27 +35,34 @@ document.getElementById('reload').onclick = () => send('reload');
 addr.addEventListener('keydown', e => {
   if (e.key === 'Enter') { send('navigate ' + addr.value); addr.blur(); }
 });
+const plus = document.createElement('button');
+plus.id = 'new';
+plus.textContent = '+';
+plus.onclick = () => send('newtab');
+tabsEl.append(plus);
+
+const tabEls = [];
 window.render = state => {
-  tabsEl.textContent = '';
-  state.tabs.forEach(t => {
+  while (tabEls.length < state.tabs.length) {
     const el = document.createElement('div');
-    el.className = 'tab' + (t.id === state.active ? ' active' : '');
     const label = document.createElement('span');
     label.className = 't';
-    label.textContent = t.title || t.url;
     const x = document.createElement('button');
     x.className = 'x';
     x.textContent = '\u00d7';
-    x.onclick = ev => { ev.stopPropagation(); send('close ' + t.id); };
-    el.onclick = () => send('switch ' + t.id);
     el.append(label, x);
-    tabsEl.append(el);
+    el.onclick = () => send('switch ' + el.dataset.id);
+    x.onclick = ev => { ev.stopPropagation(); send('close ' + el.dataset.id); };
+    tabsEl.insertBefore(el, plus);
+    tabEls.push(el);
+  }
+  while (tabEls.length > state.tabs.length) tabEls.pop().remove();
+  state.tabs.forEach((t, i) => {
+    const el = tabEls[i];
+    el.dataset.id = t.id;
+    el.className = 'tab' + (t.id === state.active ? ' active' : '');
+    el.firstChild.textContent = t.title || t.url;
   });
-  const plus = document.createElement('button');
-  plus.id = 'new';
-  plus.textContent = '+';
-  plus.onclick = () => send('newtab');
-  tabsEl.append(plus);
   if (document.activeElement !== addr) addr.value = state.address;
 };
 send('ready');
