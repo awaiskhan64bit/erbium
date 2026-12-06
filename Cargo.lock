@@ -449,6 +449,8 @@ name = "erbium"
 version = "0.3.0"
 dependencies = [
  "tao",
+ "webview2-com",
+ "windows-core",
  "wry",
 ]
 

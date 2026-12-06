@@ -10,6 +10,11 @@ repository = "https://github.com/awaiskhan64bit/erbium"
 wry = "0.58"
 tao = "0.38"
 
+# Raw WebView2 COM access (TrySuspend/Resume), already in wry's tree on Windows.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+
 [profile.release]
 lto = true
 codegen-units = 1
