@@ -77,6 +77,7 @@ erbium example.com        # bare domains get https://
 erbium "rust browser"     # anything else becomes a search
 erbium --private site.com # incognito
 erbium --devtools site.com
+erbium --mem site.com    # print shell + WebView2 tree working set every 5 s
 ```
 
 ## Roadmap
