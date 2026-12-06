@@ -37,6 +37,39 @@ const CONTENT_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
 /// Page content may only ask to open a link, and only a sane-sized one.
 const MAX_LINK_URL: usize = 64 * 1024;
 
+/// Chromium switches shared by both WebViews.
+///
+/// wry's `with_additional_browser_args` replaces its defaults instead of
+/// appending, so wry's own switches are repeated here. WebView2 ignores
+/// switches it does not support, so this stays conservative.
+#[cfg(target_os = "windows")]
+const BROWSER_ARGS: &str = concat!(
+    // wry defaults: Edge mini menu, PDF overflow UI, SmartScreen.
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
+    // No warm spare renderer kept alive for the next navigation (one process less).
+    "SpareRendererForSitePerProcess,",
+    // Cast discovery and the translate UI are unused by this shell.
+    "MediaRouter,Translate",
+    // Chromium's low-memory profile: smaller caches, raster and V8 budgets.
+    " --enable-low-end-device-mode",
+    // wry default, kept: autoplay allowed. (with_autoplay(false) breaks webview
+    // creation on this stack, so the policy switch is left exactly as it was.)
+    " --autoplay-policy=no-user-gesture-required",
+);
+
+/// Apply erbium's Chromium switches to a builder.
+fn with_browser_args(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_additional_browser_args(BROWSER_ARGS)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
+    }
+}
+
 struct Flags {
     url: Option<String>,
     private: bool,
@@ -315,11 +348,12 @@ fn main() {
 
     let toolbar = {
         let shell = Rc::clone(&shell);
-        WebViewBuilder::new_with_web_context(&mut web_context)
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_html(TOOLBAR_HTML)
             .with_background_color(TOOLBAR_BG)
             .with_bounds(rect(0.0, 0.0, w, toolbar_h))
-            .with_ipc_handler(move |req| handle_ipc(&shell, req.body()))
+            .with_ipc_handler(move |req| handle_ipc(&shell, req.body()));
+        with_browser_args(builder)
             .build_as_child(&window)
             .expect("failed to create toolbar webview")
     };
@@ -376,7 +410,7 @@ fn main() {
         if flags.private {
             builder = builder.with_incognito(true);
         }
-        builder
+        with_browser_args(builder)
             .build_as_child(&window)
             .expect("failed to create content webview")
     };
@@ -474,5 +508,30 @@ mod tests {
     fn toolbar_height_rounds_to_physical_pixels() {
         let (toolbar, _) = layout(PhysicalSize::new(800, 600), 72.4).unwrap();
         assert_eq!(px(toolbar).3, 72);
+    }
+
+    /// wry drops its defaults when browser args are set, and a few Chromium
+    /// switches would quietly trade security or stability for RAM.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn browser_args_keep_wry_defaults_and_avoid_dangerous_switches() {
+        for keep in [
+            "msWebOOUI",
+            "msPdfOOUI",
+            "msSmartScreenProtection",
+            "--autoplay-policy=no-user-gesture-required",
+        ] {
+            assert!(BROWSER_ARGS.contains(keep), "missing wry default: {keep}");
+        }
+        for banned in [
+            "--single-process",
+            "--no-sandbox",
+            "--disable-gpu ",
+            "--disable-site-isolation-trials",
+            "--renderer-process-limit",
+            "--process-per-site",
+        ] {
+            assert!(!BROWSER_ARGS.contains(banned), "banned switch: {banned}");
+        }
     }
 }
