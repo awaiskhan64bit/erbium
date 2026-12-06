@@ -37,6 +37,14 @@ const CONTENT_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
 /// Page content may only ask to open a link, and only a sane-sized one.
 const MAX_LINK_URL: usize = 64 * 1024;
 
+/// WebView2 browser arguments shared by both webviews. wry replaces its own
+/// defaults when this is set, so the ms* entries and the autoplay policy are
+/// repeated verbatim. The engine's back/forward cache is dead weight here:
+/// history lives in Rust and back/forward are ordinary `load_url` calls, so a
+/// cached page is never restored, only kept alive in memory.
+#[cfg(target_os = "windows")]
+const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache --autoplay-policy=no-user-gesture-required";
+
 struct Flags {
     url: Option<String>,
     private: bool,
@@ -113,16 +121,37 @@ fn apply_bounds(shell: &Shell, toolbar: Rect, content: Rect) {
     }
 }
 
-/// Show or hide both WebViews. Hidden WebViews also get the low memory target,
-/// which is a WebView2-only knob.
+/// Apply the browser arguments every webview in erbium shares.
+fn with_webview2_args(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_additional_browser_args(WEBVIEW2_BROWSER_ARGS)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
+    }
+}
+
+/// Show or hide both WebViews.
 fn set_webviews_visible(shell: &Shell, visible: bool) {
     if let Some(webview) = shell.content.borrow().as_ref() {
         let _ = webview.set_visible(visible);
-        set_memory_level(webview, !visible);
     }
     if let Some(webview) = shell.toolbar.borrow().as_ref() {
         let _ = webview.set_visible(visible);
-        set_memory_level(webview, !visible);
+    }
+}
+
+/// Set the low memory target on both WebViews. WebView2 trims caches and
+/// background work while the app is hidden or inactive; Normal restores it.
+fn set_webviews_memory_low(shell: &Shell, low: bool) {
+    if let Some(webview) = shell.content.borrow().as_ref() {
+        set_memory_level(webview, low);
+    }
+    if let Some(webview) = shell.toolbar.borrow().as_ref() {
+        set_memory_level(webview, low);
     }
 }
 
@@ -315,13 +344,15 @@ fn main() {
 
     let toolbar = {
         let shell = Rc::clone(&shell);
-        WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_html(TOOLBAR_HTML)
-            .with_background_color(TOOLBAR_BG)
-            .with_bounds(rect(0.0, 0.0, w, toolbar_h))
-            .with_ipc_handler(move |req| handle_ipc(&shell, req.body()))
-            .build_as_child(&window)
-            .expect("failed to create toolbar webview")
+        with_webview2_args(
+            WebViewBuilder::new_with_web_context(&mut web_context)
+                .with_html(TOOLBAR_HTML)
+                .with_background_color(TOOLBAR_BG)
+                .with_bounds(rect(0.0, 0.0, w, toolbar_h))
+                .with_ipc_handler(move |req| handle_ipc(&shell, req.body())),
+        )
+        .build_as_child(&window)
+        .expect("failed to create toolbar webview")
     };
     *shell.toolbar.borrow_mut() = Some(toolbar);
 
@@ -376,7 +407,7 @@ fn main() {
         if flags.private {
             builder = builder.with_incognito(true);
         }
-        builder
+        with_webview2_args(builder)
             .build_as_child(&window)
             .expect("failed to create content webview")
     };
@@ -384,6 +415,7 @@ fn main() {
 
     let mut last_size = Some((w as u32, h as u32));
     let mut hidden = false;
+    let mut focused = true;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -393,6 +425,15 @@ fn main() {
                 ..
             } => *control_flow = ControlFlow::Exit,
             Event::WindowEvent {
+                event: WindowEvent::Focused(is_focused),
+                ..
+            } => {
+                focused = is_focused;
+                // WebView2's Low target is meant for inactive apps: trim caches
+                // while another window has focus, restore Normal on focus.
+                set_webviews_memory_low(&shell, hidden || !focused);
+            }
+            Event::WindowEvent {
                 event: WindowEvent::Resized(size),
                 ..
             } => {
@@ -401,6 +442,7 @@ fn main() {
                     // memory target until the window comes back.
                     if !hidden {
                         set_webviews_visible(&shell, false);
+                        set_webviews_memory_low(&shell, true);
                         hidden = true;
                     }
                     last_size = None;
@@ -409,6 +451,7 @@ fn main() {
                         apply_bounds(&shell, toolbar, content);
                         if hidden {
                             set_webviews_visible(&shell, true);
+                            set_webviews_memory_low(&shell, !focused);
                             hidden = false;
                         }
                         last_size = Some((size.width, size.height));
