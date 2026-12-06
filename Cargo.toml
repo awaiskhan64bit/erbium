@@ -1,0 +1,17 @@
+[package]
+name = "oxidebrowser"
+version = "0.1.0"
+edition = "2021"
+description = "A RAM-lean browser shell written in Rust, rendering with the Chromium engine"
+license = "MIT"
+repository = "https://github.com/awais/oxidebrowser"
+
+[dependencies]
+wry = "0.58"
+tao = "0.38"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

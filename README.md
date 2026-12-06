@@ -1,0 +1,70 @@
+# OxideBrowser
+
+A RAM-lean browser shell written in Rust. Chromium renders the web; Rust runs everything else.
+
+Not a Chromium rewrite. Chromium is ~35M lines of C++ and the engine itself stays where it is (WebView2 on Windows). What Oxide owns in Rust is the whole shell around it: process, window, navigation, history, and the resource policy that keeps memory small.
+
+## Architecture
+
+```
++----------------------------------------------+
+| oxidebrowser.exe (Rust)                      |
+|  - CLI flags, URL normalization              |
+|  - bounded navigation history               |
+|  - window + webview lifecycle               |
+|  - popup / autofill / devtools policy       |
++--------------------+-------------------------+
+                     | wry (Rust binding)
++--------------------v-------------------------+
+| Chromium engine (WebView2)                   |
+|  - HTML/CSS/JS, rendering, networking        |
++----------------------------------------------+
+```
+
+Rust crates used: [`tao`](https://crates.io/crates/tao) for the window and event loop, [`wry`](https://crates.io/crates/wry) for the webview surface.
+
+## RAM strategy
+
+The peer of a browser like this is Electron or a full Chromium build. The levers Oxide pulls:
+
+- **One webview, one window.** No per-tab renderer sprawl, no extension processes.
+- **Bounded history.** `HISTORY_CAP = 256` URLs, oldest dropped first. A browser can remember forever; this one deliberately does not.
+- **No popups.** `window.open` is denied instead of spawning more webviews.
+- **Autofill off.** Less retained state, less memory.
+- **Shared engine runtime.** WebView2 is a shared Chromium runtime, not a bundled browser.
+- **Private mode on demand.** `--private` runs incognito, so nothing accumulates on disk.
+
+Target: a lightweight 200MB-class working set for normal browsing, versus the multi-process blowup of a full browser. It is a webview, so Chromium's own footprint is the floor.
+
+## Build
+
+Requires Rust, plus a C++ linker on Windows:
+
+- MSVC toolchain: Visual Studio Build Tools with the "Desktop development with C++" workload, or
+- GNU toolchain: `rustup default stable-x86_64-pc-windows-gnu` with mingw-w64.
+
+```
+cargo build --release
+cargo test
+```
+
+## Usage
+
+```
+oxidebrowser                    # opens the home page
+oxidebrowser example.com        # bare domains get https://
+oxidebrowser "rust browser"     # anything else becomes a search
+oxidebrowser --private site.com # incognito
+oxidebrowser --devtools site.com
+```
+
+## Roadmap
+
+- Address bar and keyboard shortcuts (Ctrl+L, Alt+Left/Right)
+- Tabs that suspend when hidden, instead of staying resident
+- Request blocking at the wry navigation hook
+- Session restore with a hard cap
+
+## License
+
+MIT
