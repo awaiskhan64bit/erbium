@@ -18,6 +18,13 @@ html5ever = "0.40"
 webview2-com = "0.39"
 windows-core = "0.62"
 
+# Test-only dependencies for the src/minicss.rs prototype (not linked into the
+# browser binary).
+[dev-dependencies]
+cssparser = "0.38"
+html5ever = "0.40"
+
+
 [profile.release]
 lto = true
 codegen-units = 1
