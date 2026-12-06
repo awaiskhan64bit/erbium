@@ -33,6 +33,9 @@ const TOOLBAR_BG: (u8, u8, u8, u8) = (27, 27, 29, 255);
 /// Web content background before a page paints. Opaque on purpose.
 const CONTENT_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
 
+/// Page content may only ask to open a link, and only a sane-sized one.
+const MAX_LINK_URL: usize = 64 * 1024;
+
 struct Flags {
     url: Option<String>,
     private: bool,
@@ -61,6 +64,8 @@ struct Shell {
     tabs: RefCell<TabSet>,
     toolbar: RefCell<Option<WebView>>,
     content: RefCell<Option<WebView>>,
+    /// Last JS sent to the toolbar; identical states are not re-sent.
+    last_state: RefCell<String>,
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -165,6 +170,14 @@ fn push_state(shell: &Rc<Shell>) {
         "window.render({{tabs:[{tabs_json}],active:{active},address:{}}});",
         js_str(&address)
     );
+    {
+        let mut last = shell.last_state.borrow_mut();
+        if last.as_str() == js.as_str() {
+            return;
+        }
+        last.clear();
+        last.push_str(&js);
+    }
     if let Some(toolbar) = shell.toolbar.borrow().as_ref() {
         let _ = toolbar.evaluate_script(&js);
     }
@@ -177,29 +190,38 @@ fn load(shell: &Rc<Shell>, url: &str) {
 }
 
 fn navigate(shell: &Rc<Shell>, url: String) {
-    shell.tabs.borrow_mut().active_tab_mut().visit(url.clone());
+    shell.tabs.borrow_mut().active_tab_mut().visit(url.as_str());
     push_state(shell);
     load(shell, &url);
 }
 
 fn load_active(shell: &Rc<Shell>) {
-    let url = shell.tabs.borrow().active_tab().url().to_string();
-    load(shell, &url);
+    let tabs = shell.tabs.borrow();
+    if let Some(content) = shell.content.borrow().as_ref() {
+        let _ = content.load_url(tabs.active_tab().url());
+    }
 }
 
-fn handle_ipc(shell: &Rc<Shell>, msg: String) {
-    let (cmd, arg) = msg.split_once(' ').unwrap_or((msg.as_str(), ""));
+/// Open a link coming from page content as a tab.
+fn open_link(shell: &Rc<Shell>, url: &str) {
+    if !is_web_url(url) {
+        return;
+    }
+    shell.tabs.borrow_mut().open(url);
+    push_state(shell);
+    load(shell, url);
+}
+
+fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
+    let (cmd, arg) = msg.split_once(' ').unwrap_or((msg, ""));
     match cmd {
-        "ready" => push_state(shell),
-        "navigate" => navigate(shell, normalize_url(arg)),
-        "openlink" => {
-            if is_web_url(arg) {
-                let url = arg.to_string();
-                shell.tabs.borrow_mut().open(url.clone());
-                push_state(shell);
-                load(shell, &url);
-            }
+        "ready" => {
+            // The toolbar just (re)loaded: its DOM may be empty, force a push.
+            shell.last_state.borrow_mut().clear();
+            push_state(shell);
         }
+        "navigate" => navigate(shell, normalize_url(arg)),
+        "openlink" => open_link(shell, arg),
         "newtab" => {
             shell.tabs.borrow_mut().open(HOME_PAGE);
             push_state(shell);
@@ -222,27 +244,17 @@ fn handle_ipc(shell: &Rc<Shell>, msg: String) {
             }
         }
         "back" => {
-            let url = shell
-                .tabs
-                .borrow_mut()
-                .active_tab_mut()
-                .back()
-                .map(str::to_string);
-            if let Some(url) = url {
+            let moved = shell.tabs.borrow_mut().active_tab_mut().back().is_some();
+            if moved {
                 push_state(shell);
-                load(shell, &url);
+                load_active(shell);
             }
         }
         "forward" => {
-            let url = shell
-                .tabs
-                .borrow_mut()
-                .active_tab_mut()
-                .forward()
-                .map(str::to_string);
-            if let Some(url) = url {
+            let moved = shell.tabs.borrow_mut().active_tab_mut().forward().is_some();
+            if moved {
                 push_state(shell);
-                load(shell, &url);
+                load_active(shell);
             }
         }
         "reload" => {
@@ -281,9 +293,10 @@ fn main() {
     };
 
     let shell = Rc::new(Shell {
-        tabs: RefCell::new(TabSet::new(start.clone(), HISTORY_CAP)),
+        tabs: RefCell::new(TabSet::new(start.as_str(), HISTORY_CAP)),
         toolbar: RefCell::new(None),
         content: RefCell::new(None),
+        last_state: RefCell::new(String::new()),
     });
 
     let toolbar = {
@@ -292,7 +305,7 @@ fn main() {
             .with_html(TOOLBAR_HTML)
             .with_background_color(TOOLBAR_BG)
             .with_bounds(rect(0.0, 0.0, w, toolbar_h))
-            .with_ipc_handler(move |req| handle_ipc(&shell, req.body().to_string()))
+            .with_ipc_handler(move |req| handle_ipc(&shell, req.body()))
             .build_as_child(&window)
             .expect("failed to create toolbar webview")
     };
@@ -316,19 +329,35 @@ fn main() {
             .with_permission_handler(|_kind| wry::PermissionResponse::Deny)
             .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
             .with_initialization_script(LINK_INIT_SCRIPT)
-            .with_ipc_handler(move |req| handle_ipc(&shell_for_links, req.body().to_string()))
+            .with_ipc_handler(move |req| {
+                // Page content is untrusted: it may only ask to open a link.
+                if let Some(url) = req.body().strip_prefix("openlink ") {
+                    if url.len() <= MAX_LINK_URL {
+                        open_link(&shell_for_links, url);
+                    }
+                }
+            })
             .with_on_page_load_handler(move |event, url| {
-                if matches!(event, PageLoadEvent::Finished) {
-                    shell_for_load
-                        .tabs
-                        .borrow_mut()
-                        .active_tab_mut()
-                        .visit(url);
+                if !matches!(event, PageLoadEvent::Finished) {
+                    return;
+                }
+                let changed = shell_for_load
+                    .tabs
+                    .borrow_mut()
+                    .active_tab_mut()
+                    .visit(url);
+                if changed {
                     push_state(&shell_for_load);
                 }
             })
             .with_document_title_changed_handler(move |title| {
-                shell_for_title.tabs.borrow_mut().active_tab_mut().title = shorten_title(&title);
+                let short = shorten_title(&title);
+                let mut tabs = shell_for_title.tabs.borrow_mut();
+                if tabs.active_tab().title == short {
+                    return;
+                }
+                tabs.active_tab_mut().title = short;
+                drop(tabs);
                 push_state(&shell_for_title);
             });
         if flags.private {
