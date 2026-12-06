@@ -154,6 +154,25 @@ impl Tab {
     }
 }
 
+/// RAM policy: remember whether we already asked WebView2 for a low memory
+/// target, so ordinary window resizes don't re-issue the same COM call.
+#[derive(Debug, Default)]
+pub struct MemoryTarget {
+    low: bool,
+}
+
+impl MemoryTarget {
+    /// Returns the new level only when it changes (`true` = low, `false` = normal).
+    pub fn update(&mut self, low: bool) -> Option<bool> {
+        if low == self.low {
+            None
+        } else {
+            self.low = low;
+            Some(low)
+        }
+    }
+}
+
 /// The tab set: always at least one tab, active index always valid.
 #[derive(Debug)]
 pub struct TabSet {
@@ -363,5 +382,14 @@ mod tests {
         assert!(!is_web_url("javascript:alert(1)"));
         assert!(!is_web_url("file:///C:/secret"));
         assert!(!is_web_url("https://example.com/a b"));
+    }
+
+    #[test]
+    fn memory_target_only_changes_once() {
+        let mut m = MemoryTarget::default();
+        assert_eq!(m.update(false), None);
+        assert_eq!(m.update(true), Some(true));
+        assert_eq!(m.update(true), None);
+        assert_eq!(m.update(false), Some(false));
     }
 }

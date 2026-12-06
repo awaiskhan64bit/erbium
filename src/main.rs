@@ -18,7 +18,9 @@ use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::WindowBuilder;
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
-use browser::{is_web_url, normalize_url, shorten_title, TabSet, HISTORY_CAP, HOME_PAGE};
+use browser::{
+    is_web_url, normalize_url, shorten_title, MemoryTarget, TabSet, HISTORY_CAP, HOME_PAGE,
+};
 use ui::{LINK_INIT_SCRIPT, TOOLBAR_HTML};
 
 /// Toolbar strip height in logical pixels.
@@ -60,6 +62,24 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
         size: PhysicalSize::new(w.max(1.0).round() as u32, h.max(1.0).round() as u32).into(),
     }
 }
+
+/// RAM policy: a minimized window shows nothing, so ask WebView2 for a low
+/// memory target (best effort, scripts keep running) and restore it on the way
+/// back. This is the supported API; browser switches are not.
+#[cfg(target_os = "windows")]
+fn set_memory_target(webview: &WebView, low: bool) {
+    use wry::{MemoryUsageLevel, WebViewExtWindows};
+
+    let level = if low {
+        MemoryUsageLevel::Low
+    } else {
+        MemoryUsageLevel::Normal
+    };
+    let _ = webview.set_memory_usage_level(level);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_memory_target(_webview: &WebView, _low: bool) {}
 
 fn js_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -234,8 +254,10 @@ fn main() {
             .with_url(&start)
             .with_bounds(rect(0.0, toolbar_h, w, h - toolbar_h))
             .with_devtools(flags.devtools)
-            // Less memory and fewer surprises: no form autofill, no popups,
-            // no zoom state, and page permission requests are denied.
+            // Less memory and fewer surprises: no autoplaying media, no form
+            // autofill, no popups, no zoom state, and page permission
+            // requests are denied.
+            .with_autoplay(false)
             .with_general_autofill_enabled(false)
             .with_hotkeys_zoom(false)
             .with_permission_handler(|_kind| wry::PermissionResponse::Deny)
@@ -265,6 +287,10 @@ fn main() {
     };
     *shell.content.borrow_mut() = Some(content);
 
+    // RAM policy: only touch WebView2's memory target when the window is
+    // actually minimized or restored, not on every resize event.
+    let mut memory_target = MemoryTarget::default();
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -276,6 +302,16 @@ fn main() {
                 event: WindowEvent::Resized(size),
                 ..
             } => {
+                // A minimized Windows window reports a 0x0 size.
+                let minimized = size.width == 0 || size.height == 0;
+                if let Some(low) = memory_target.update(minimized) {
+                    if let Some(content) = shell.content.borrow().as_ref() {
+                        set_memory_target(content, low);
+                    }
+                    if let Some(toolbar) = shell.toolbar.borrow().as_ref() {
+                        set_memory_target(toolbar, low);
+                    }
+                }
                 if let Some(content) = shell.content.borrow().as_ref() {
                     let _ = content.set_bounds(rect(
                         0.0,
