@@ -9,6 +9,11 @@ mod browser;
 mod ui;
 mod webview2;
 
+// Prototype style resolver, compiled for tests only: it must not change the
+// shipped binary. See ENGINE_PORTING.md ("text and style" rung).
+#[cfg(test)]
+mod minicss;
+
 use std::cell::RefCell;
 use std::env;
 use std::path::PathBuf;

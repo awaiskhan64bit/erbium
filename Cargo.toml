@@ -10,6 +10,13 @@ repository = "https://github.com/awaiskhan64bit/erbium"
 wry = "0.58"
 tao = "0.38"
 
+# Test-only dependencies for the src/minicss.rs prototype (not linked into the
+# browser binary).
+[dev-dependencies]
+cssparser = "0.38"
+html5ever = "0.40"
+
+
 [profile.release]
 lto = true
 codegen-units = 1
