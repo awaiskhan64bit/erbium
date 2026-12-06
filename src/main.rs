@@ -24,6 +24,12 @@ use ui::{LINK_INIT_SCRIPT, TOOLBAR_HTML};
 /// Toolbar strip height in logical pixels.
 const TOOLBAR_H: f64 = 72.0;
 
+/// Toolbar chrome color, matching the HTML body background.
+const TOOLBAR_BG: (u8, u8, u8, u8) = (27, 27, 29, 255);
+
+/// Web content background before a page paints. Opaque on purpose.
+const CONTENT_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
+
 struct Flags {
     url: Option<String>,
     private: bool,
@@ -58,6 +64,63 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
     Rect {
         position: PhysicalPosition::new(x.round() as i32, y.round() as i32).into(),
         size: PhysicalSize::new(w.max(1.0).round() as u32, h.max(1.0).round() as u32).into(),
+    }
+}
+
+/// Physical bounds for (toolbar, content), or `None` when the window has no
+/// drawable area (minimized or zero-sized).
+fn layout(size: PhysicalSize<u32>, toolbar_h: f64) -> Option<(Rect, Rect)> {
+    if size.width == 0 || size.height == 0 {
+        return None;
+    }
+    let toolbar_h = (toolbar_h.round() as u32).min(size.height);
+    Some((
+        rect(0.0, 0.0, size.width as f64, toolbar_h as f64),
+        rect(
+            0.0,
+            toolbar_h as f64,
+            size.width as f64,
+            (size.height - toolbar_h) as f64,
+        ),
+    ))
+}
+
+fn apply_bounds(shell: &Shell, toolbar: Rect, content: Rect) {
+    if let Some(webview) = shell.toolbar.borrow().as_ref() {
+        let _ = webview.set_bounds(toolbar);
+    }
+    if let Some(webview) = shell.content.borrow().as_ref() {
+        let _ = webview.set_bounds(content);
+    }
+}
+
+/// Show or hide both WebViews. Hidden WebViews also get the low memory target,
+/// which is a WebView2-only knob.
+fn set_webviews_visible(shell: &Shell, visible: bool) {
+    if let Some(webview) = shell.content.borrow().as_ref() {
+        let _ = webview.set_visible(visible);
+        set_memory_level(webview, !visible);
+    }
+    if let Some(webview) = shell.toolbar.borrow().as_ref() {
+        let _ = webview.set_visible(visible);
+        set_memory_level(webview, !visible);
+    }
+}
+
+fn set_memory_level(webview: &WebView, low: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use wry::{MemoryUsageLevel, WebViewExtWindows};
+        let level = if low {
+            MemoryUsageLevel::Low
+        } else {
+            MemoryUsageLevel::Normal
+        };
+        let _ = webview.set_memory_usage_level(level);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (webview, low);
     }
 }
 
@@ -197,13 +260,15 @@ fn main() {
         .unwrap_or_else(|| HOME_PAGE.to_string());
 
     let event_loop = EventLoop::new();
+    // Keep the host window opaque and non-layered: that is the fast path for
+    // windowed WebView2. Transparency forces a DWM blur/layered path.
     let window = WindowBuilder::new()
         .with_title("Erbium")
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
         .build(&event_loop)
         .expect("failed to create window");
 
-    let toolbar_h = TOOLBAR_H * window.scale_factor();
+    let mut toolbar_h = TOOLBAR_H * window.scale_factor();
     let (w, h) = {
         let s = window.inner_size();
         (s.width as f64, s.height as f64)
@@ -219,6 +284,7 @@ fn main() {
         let shell = Rc::clone(&shell);
         WebViewBuilder::new()
             .with_html(TOOLBAR_HTML)
+            .with_background_color(TOOLBAR_BG)
             .with_bounds(rect(0.0, 0.0, w, toolbar_h))
             .with_ipc_handler(move |req| handle_ipc(&shell, req.body().to_string()))
             .build_as_child(&window)
@@ -232,6 +298,7 @@ fn main() {
         let shell_for_links = Rc::clone(&shell);
         let mut builder = WebViewBuilder::new()
             .with_url(&start)
+            .with_background_color(CONTENT_BG)
             .with_bounds(rect(0.0, toolbar_h, w, h - toolbar_h))
             .with_devtools(flags.devtools)
             // Less memory and fewer surprises: no form autofill, no popups,
@@ -265,6 +332,9 @@ fn main() {
     };
     *shell.content.borrow_mut() = Some(content);
 
+    let mut last_size = Some((w as u32, h as u32));
+    let mut hidden = false;
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -276,19 +346,83 @@ fn main() {
                 event: WindowEvent::Resized(size),
                 ..
             } => {
-                if let Some(content) = shell.content.borrow().as_ref() {
-                    let _ = content.set_bounds(rect(
-                        0.0,
-                        toolbar_h,
-                        size.width as f64,
-                        size.height as f64 - toolbar_h,
-                    ));
+                if size.width == 0 || size.height == 0 {
+                    // Minimized: stop painting and drop the WebViews to the low
+                    // memory target until the window comes back.
+                    if !hidden {
+                        set_webviews_visible(&shell, false);
+                        hidden = true;
+                    }
+                    last_size = None;
+                } else if hidden || last_size != Some((size.width, size.height)) {
+                    if let Some((toolbar, content)) = layout(size, toolbar_h) {
+                        apply_bounds(&shell, toolbar, content);
+                        if hidden {
+                            set_webviews_visible(&shell, true);
+                            hidden = false;
+                        }
+                        last_size = Some((size.width, size.height));
+                    }
                 }
-                if let Some(toolbar) = shell.toolbar.borrow().as_ref() {
-                    let _ = toolbar.set_bounds(rect(0.0, 0.0, size.width as f64, toolbar_h));
+            }
+            Event::WindowEvent {
+                event:
+                    WindowEvent::ScaleFactorChanged {
+                        scale_factor,
+                        new_inner_size,
+                    },
+                ..
+            } => {
+                // The toolbar height is physical, so a DPI change needs a fresh
+                // layout even when the pixel size looks unchanged.
+                toolbar_h = TOOLBAR_H * scale_factor;
+                last_size = None;
+                if !hidden {
+                    let size = *new_inner_size;
+                    if let Some((toolbar, content)) = layout(size, toolbar_h) {
+                        apply_bounds(&shell, toolbar, content);
+                        last_size = Some((size.width, size.height));
+                    }
                 }
             }
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(rect: Rect) -> (i32, i32, u32, u32) {
+        let p = rect.position.to_physical::<i32>(1.0);
+        let s = rect.size.to_physical::<u32>(1.0);
+        (p.x, p.y, s.width, s.height)
+    }
+
+    #[test]
+    fn no_layout_when_the_window_has_no_drawable_area() {
+        assert!(layout(PhysicalSize::new(0, 800), 72.0).is_none());
+        assert!(layout(PhysicalSize::new(1280, 0), 72.0).is_none());
+    }
+
+    #[test]
+    fn layout_splits_the_toolbar_from_content() {
+        let (toolbar, content) = layout(PhysicalSize::new(1280, 800), 72.0).unwrap();
+        assert_eq!(px(toolbar), (0, 0, 1280, 72));
+        assert_eq!(px(content), (0, 72, 1280, 728));
+    }
+
+    #[test]
+    fn layout_clamps_the_toolbar_to_a_short_window() {
+        let (toolbar, content) = layout(PhysicalSize::new(640, 40), 72.0).unwrap();
+        assert_eq!(px(toolbar), (0, 0, 640, 40));
+        assert_eq!(px(content).1, 40);
+    }
+
+    #[test]
+    fn toolbar_height_rounds_to_physical_pixels() {
+        let (toolbar, _) = layout(PhysicalSize::new(800, 600), 72.4).unwrap();
+        assert_eq!(px(toolbar).3, 72);
+    }
 }
