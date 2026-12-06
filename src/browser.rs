@@ -10,6 +10,10 @@ pub const HISTORY_CAP: usize = 256;
 /// RAM policy: page titles can be arbitrarily long; keep a display-sized prefix.
 pub const TITLE_CAP: usize = 120;
 
+/// RAM policy: a URL longer than this is not remembered in history. The
+/// count cap alone still lets 256 multi-megabyte URLs per tab pile up.
+pub const URL_CAP: usize = 8 * 1024;
+
 /// RAM/CPU policy: every tab keeps its own bounded history and is re-serialized
 /// into the toolbar on each event, so the tab count is bounded too.
 pub const TAB_CAP: usize = 32;
@@ -106,6 +110,12 @@ impl History {
     pub fn visit(&mut self, url: impl AsRef<str>) -> bool {
         let url = url.as_ref();
         if self.entries.get(self.cursor).map(String::as_str) == Some(url) {
+            return false;
+        }
+        // shortcut: oversized URLs are dropped, never truncated, so back()
+        // can never navigate to a fabricated URL. Widen URL_CAP if real pages
+        // need to round-trip longer ones.
+        if url.len() > URL_CAP {
             return false;
         }
         self.entries.truncate(self.cursor + 1);
@@ -327,6 +337,28 @@ mod tests {
         h.visit("https://a.com");
         h.visit("https://a.com");
         assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn oversized_urls_are_not_retained() {
+        let mut h = History::new(8);
+        h.visit("https://a.com");
+        let huge = format!("https://e.com/{}", "x".repeat(URL_CAP));
+        assert!(!h.visit(&huge));
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.current(), Some("https://a.com"));
+        assert!(h.visit("https://b.com"));
+        assert_eq!(h.current(), Some("https://b.com"));
+    }
+
+    #[test]
+    fn a_url_exactly_at_the_cap_is_kept() {
+        let mut h = History::new(8);
+        let prefix = "https://e.com/";
+        let url = format!("{prefix}{}", "x".repeat(URL_CAP - prefix.len()));
+        assert_eq!(url.len(), URL_CAP);
+        assert!(h.visit(&url));
+        assert_eq!(h.current(), Some(url.as_str()));
     }
 
     #[test]

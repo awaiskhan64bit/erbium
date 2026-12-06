@@ -6,6 +6,7 @@
 //! engine-side Rust migration would look like, step by step.
 
 mod browser;
+mod mem;
 mod reader;
 mod ui;
 mod webview2;
@@ -14,9 +15,10 @@ use std::cell::RefCell;
 use std::env;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use tao::dpi::{PhysicalPosition, PhysicalSize};
-use tao::event::{Event, WindowEvent};
+use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::WindowBuilder;
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
@@ -42,18 +44,25 @@ struct Flags {
     url: Option<String>,
     private: bool,
     devtools: bool,
+    mem: bool,
 }
 
 fn parse_flags() -> Flags {
+    parse_args(env::args().skip(1))
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Flags {
     let mut flags = Flags {
         url: None,
         private: false,
         devtools: false,
+        mem: false,
     };
-    for arg in env::args().skip(1) {
+    for arg in args {
         match arg.as_str() {
             "--private" | "-p" => flags.private = true,
             "--devtools" => flags.devtools = true,
+            "--mem" => flags.mem = true,
             _ => flags.url = Some(arg),
         }
     }
@@ -66,6 +75,8 @@ struct Shell {
     tabs: RefCell<TabSet>,
     toolbar: RefCell<Option<WebView>>,
     content: RefCell<Option<WebView>>,
+    /// Scratch buffer for the next toolbar state; reused, never kept.
+    state: RefCell<String>,
     /// Last JS sent to the toolbar; identical states are not re-sent.
     last_state: RefCell<String>,
 }
@@ -144,8 +155,7 @@ fn set_memory_level(webview: &WebView, low: bool) {
     }
 }
 
-fn js_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn write_js_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -156,42 +166,47 @@ fn js_str(s: &str) -> String {
         }
     }
     out.push('"');
-    out
+}
+
+/// Serialize the Rust-owned tab state as the toolbar `render(...)` call.
+/// Written into one reused buffer, so a push allocates nothing after warmup.
+fn write_state(out: &mut String, tabs: &TabSet) {
+    use std::fmt::Write;
+    out.clear();
+    out.push_str("window.render({tabs:[");
+    for (i, tab) in tabs.tabs().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, r#"{{"id":{i},"title":"#);
+        write_js_str(out, &tab.title);
+        out.push_str(",\"url\":");
+        write_js_str(out, tab.url());
+        out.push('}');
+    }
+    let _ = write!(out, "],active:{},address:", tabs.active());
+    write_js_str(out, tabs.active_tab().url());
+    out.push_str("});");
 }
 
 /// Push the Rust-owned tab state into the toolbar webview.
 fn push_state(shell: &Rc<Shell>) {
-    let (tabs_json, active, address) = {
-        let tabs = shell.tabs.borrow();
-        let list = tabs
-            .tabs()
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                format!(
-                    r#"{{"id":{i},"title":{},"url":{}}}"#,
-                    js_str(&t.title),
-                    js_str(t.url())
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        (list, tabs.active(), tabs.active_tab().url().to_string())
-    };
-    let js = format!(
-        "window.render({{tabs:[{tabs_json}],active:{active},address:{}}});",
-        js_str(&address)
-    );
-    {
+    let changed = {
+        let mut state = shell.state.borrow_mut();
+        write_state(&mut state, &shell.tabs.borrow());
         let mut last = shell.last_state.borrow_mut();
-        if last.as_str() == js.as_str() {
-            return;
+        if state.as_str() == last.as_str() {
+            false
+        } else {
+            std::mem::swap(&mut *state, &mut *last);
+            true
         }
-        last.clear();
-        last.push_str(&js);
+    };
+    if !changed {
+        return;
     }
     if let Some(toolbar) = shell.toolbar.borrow().as_ref() {
-        let _ = toolbar.evaluate_script(&js);
+        let _ = toolbar.evaluate_script(&shell.last_state.borrow());
     }
 }
 
@@ -348,6 +363,7 @@ fn main() {
         tabs: RefCell::new(TabSet::new(start.as_str(), HISTORY_CAP)),
         toolbar: RefCell::new(None),
         content: RefCell::new(None),
+        state: RefCell::new(String::new()),
         last_state: RefCell::new(String::new()),
     });
 
@@ -422,10 +438,24 @@ fn main() {
 
     let mut last_size = Some((w as u32, h as u32));
     let mut hidden = false;
+    // `--mem`: print the shell and its WebView2 tree every few seconds.
+    let interval = Duration::from_secs(mem::REPORT_INTERVAL_SECS);
+    let mut next_mem = flags.mem.then(|| Instant::now() + interval);
+    if flags.mem {
+        mem::report();
+    }
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        *control_flow = match next_mem {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        };
         match event {
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) if next_mem.is_some() => {
+                mem::report();
+                next_mem = Some(Instant::now() + interval);
+                *control_flow = ControlFlow::WaitUntil(next_mem.unwrap());
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -512,5 +542,51 @@ mod tests {
     fn toolbar_height_rounds_to_physical_pixels() {
         let (toolbar, _) = layout(PhysicalSize::new(800, 600), 72.4).unwrap();
         assert_eq!(px(toolbar).3, 72);
+    }
+
+    #[test]
+    fn toolbar_state_is_the_expected_protocol() {
+        let mut tabs = TabSet::new("https://a.com", 8);
+        tabs.active_tab_mut().title = "A".into();
+        tabs.open("https://b.com");
+        tabs.active_tab_mut().title = "B".into();
+        let mut out = String::new();
+        write_state(&mut out, &tabs);
+        assert_eq!(
+            out,
+            r#"window.render({tabs:[{"id":0,"title":"A","url":"https://a.com"},{"id":1,"title":"B","url":"https://b.com"}],active:1,address:"https://b.com"});"#
+        );
+    }
+
+    #[test]
+    fn toolbar_state_escapes_quotes_backslashes_and_newlines() {
+        let mut tabs = TabSet::new("https://a.com", 8);
+        tabs.active_tab_mut().title = "a \"b\" \\ c\n".into();
+        let mut out = String::new();
+        write_state(&mut out, &tabs);
+        assert!(out.contains(r#""title":"a \"b\" \\ c ""#));
+    }
+
+    #[test]
+    fn toolbar_state_reuses_the_buffer() {
+        let tabs = TabSet::new("https://a.com", 8);
+        let mut out = String::from("stale state, must be replaced");
+        write_state(&mut out, &tabs);
+        assert!(out.starts_with("window.render({tabs:["));
+        assert!(!out.contains("stale"));
+    }
+
+    #[test]
+    fn flags_parse_mem_without_stealing_the_url() {
+        let flags = parse_args(["--mem".to_string(), "example.com".to_string()]);
+        assert!(flags.mem);
+        assert_eq!(flags.url.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn flags_default_to_home_with_nothing_enabled() {
+        let flags = parse_args(Vec::<String>::new());
+        assert!(flags.url.is_none());
+        assert!(!flags.mem && !flags.private && !flags.devtools);
     }
 }
