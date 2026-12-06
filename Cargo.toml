@@ -9,6 +9,8 @@ repository = "https://github.com/awaiskhan64bit/erbium"
 [dependencies]
 wry = "0.58"
 tao = "0.38"
+# Layout/paint prototype (src/miniengine.rs), reachable with --miniengine.
+html5ever = "0.40"
 
 [profile.release]
 lto = true

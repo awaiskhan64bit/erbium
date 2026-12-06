@@ -6,6 +6,7 @@
 //! engine-side Rust migration would look like, step by step.
 
 mod browser;
+mod miniengine;
 mod ui;
 mod webview2;
 
@@ -41,6 +42,9 @@ struct Flags {
     url: Option<String>,
     private: bool,
     devtools: bool,
+    /// Debug flag: render an HTML file with the mini engine instead of
+    /// starting the WebView shell.
+    miniengine: Option<String>,
 }
 
 fn parse_flags() -> Flags {
@@ -48,11 +52,14 @@ fn parse_flags() -> Flags {
         url: None,
         private: false,
         devtools: false,
+        miniengine: None,
     };
-    for arg in env::args().skip(1) {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--private" | "-p" => flags.private = true,
             "--devtools" => flags.devtools = true,
+            "--miniengine" => flags.miniengine = args.next(),
             _ => flags.url = Some(arg),
         }
     }
@@ -279,6 +286,18 @@ fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
 
 fn main() {
     let flags = parse_flags();
+    // Debug path: the mini engine is a self-contained prototype and must not
+    // touch the window or WebView2 at all.
+    if let Some(path) = flags.miniengine.as_deref() {
+        match miniengine::render_file(std::path::Path::new(path)) {
+            Ok(output) => println!("miniengine: wrote {}", output.display()),
+            Err(err) => {
+                eprintln!("miniengine: {path}: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // The engine is the one thing erbium cannot run without; check it before
     // any window work so a missing runtime is a clear message, not a panic.
     webview2::warn_if_missing();
