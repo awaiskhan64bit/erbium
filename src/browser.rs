@@ -10,6 +10,10 @@ pub const HISTORY_CAP: usize = 256;
 /// RAM policy: page titles can be arbitrarily long; keep a display-sized prefix.
 pub const TITLE_CAP: usize = 120;
 
+/// RAM/CPU policy: every tab keeps its own bounded history and is re-serialized
+/// into the toolbar on each event, so the tab count is bounded too.
+pub const TAB_CAP: usize = 32;
+
 /// Turn whatever the user typed into something a webview can load.
 /// Bare domains get `https://`, anything with a space (or no dot) becomes a Google search.
 pub fn normalize_url(input: &str) -> String {
@@ -17,16 +21,23 @@ pub fn normalize_url(input: &str) -> String {
     if s.is_empty() {
         return HOME_PAGE.to_string();
     }
-    let lower = s.to_ascii_lowercase();
     const SCHEMES: [&str; 5] = ["http://", "https://", "file://", "about:", "data:"];
-    if SCHEMES.iter().any(|p| lower.starts_with(p)) {
+    if SCHEMES.iter().any(|p| starts_with_ignore_ascii_case(s, p)) {
         return s.to_string();
     }
-    let local = lower.starts_with("localhost") || lower.starts_with("127.0.0.1");
+    let local = starts_with_ignore_ascii_case(s, "localhost")
+        || starts_with_ignore_ascii_case(s, "127.0.0.1");
     if !s.contains(' ') && (s.contains('.') || local) {
         return format!("https://{s}");
     }
     search(s)
+}
+
+/// ASCII-case-insensitive prefix check without allocating a lowercased copy.
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 pub fn search(query: &str) -> String {
@@ -35,17 +46,23 @@ pub fn search(query: &str) -> String {
 
 /// Keep only a display-sized prefix of a page title (char-safe), trimmed.
 pub fn shorten_title(title: &str) -> String {
-    title.chars().take(TITLE_CAP).collect::<String>().trim().to_string()
+    let end = title
+        .char_indices()
+        .nth(TITLE_CAP)
+        .map_or(title.len(), |(index, _)| index);
+    title[..end].trim().to_string()
 }
 
 /// Only real web URLs are allowed to be opened from page content.
 /// Blocks javascript:, file:, data: and anything with whitespace.
 pub fn is_web_url(url: &str) -> bool {
-    let u = url.trim().to_ascii_lowercase();
-    (u.starts_with("https://") || u.starts_with("http://")) && !u.chars().any(|c| c.is_whitespace())
+    let u = url.trim();
+    (starts_with_ignore_ascii_case(u, "https://") || starts_with_ignore_ascii_case(u, "http://"))
+        && !u.chars().any(char::is_whitespace)
 }
 
 fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         match b {
@@ -53,7 +70,11 @@ fn percent_encode(input: &str) -> String {
                 out.push(b as char)
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
         }
     }
     out
@@ -80,18 +101,21 @@ impl History {
 
     /// Record a navigation. Re-visiting the current entry is a no-op, and
     /// navigating after going back drops the forward tail, like a real browser.
-    pub fn visit(&mut self, url: impl Into<String>) {
-        let url = url.into();
-        if self.entries.get(self.cursor) == Some(&url) {
-            return;
+    /// Returns false when nothing changed. The URL is compared before it is
+    /// copied, so a no-op visit does not allocate.
+    pub fn visit(&mut self, url: impl AsRef<str>) -> bool {
+        let url = url.as_ref();
+        if self.entries.get(self.cursor).map(String::as_str) == Some(url) {
+            return false;
         }
         self.entries.truncate(self.cursor + 1);
-        self.entries.push(url);
+        self.entries.push(url.to_string());
         if self.entries.len() > self.cap {
             let overflow = self.entries.len() - self.cap;
             self.entries.drain(0..overflow);
         }
         self.cursor = self.entries.len() - 1;
+        true
     }
 
     pub fn back(&mut self) -> Option<&str> {
@@ -128,7 +152,7 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(url: impl Into<String>, cap: usize) -> Self {
+    pub fn new(url: impl AsRef<str>, cap: usize) -> Self {
         let mut history = History::new(cap);
         history.visit(url);
         Self {
@@ -141,8 +165,8 @@ impl Tab {
         self.history.current().unwrap_or(HOME_PAGE)
     }
 
-    pub fn visit(&mut self, url: impl Into<String>) {
-        self.history.visit(url);
+    pub fn visit(&mut self, url: impl AsRef<str>) -> bool {
+        self.history.visit(url)
     }
 
     pub fn back(&mut self) -> Option<&str> {
@@ -164,7 +188,7 @@ pub struct TabSet {
 
 #[allow(dead_code)]
 impl TabSet {
-    pub fn new(start: impl Into<String>, cap: usize) -> Self {
+    pub fn new(start: impl AsRef<str>, cap: usize) -> Self {
         Self {
             tabs: vec![Tab::new(start, cap)],
             active: 0,
@@ -173,9 +197,12 @@ impl TabSet {
     }
 
     /// Open a tab and make it active. Returns its id.
-    pub fn open(&mut self, url: impl Into<String>) -> usize {
-        self.tabs.push(Tab::new(url, self.cap));
-        self.active = self.tabs.len() - 1;
+    /// At TAB_CAP the set does not grow and the active id is returned.
+    pub fn open(&mut self, url: impl AsRef<str>) -> usize {
+        if self.tabs.len() < TAB_CAP {
+            self.tabs.push(Tab::new(url, self.cap));
+            self.active = self.tabs.len() - 1;
+        }
         self.active
     }
 
@@ -363,5 +390,35 @@ mod tests {
         assert!(!is_web_url("javascript:alert(1)"));
         assert!(!is_web_url("file:///C:/secret"));
         assert!(!is_web_url("https://example.com/a b"));
+    }
+
+    #[test]
+    fn scheme_matching_is_case_insensitive() {
+        assert_eq!(normalize_url("HTTP://example.com"), "HTTP://example.com");
+    }
+
+    #[test]
+    fn search_encodes_reserved_characters() {
+        assert_eq!(search("a&b"), "https://www.google.com/search?q=a%26b");
+    }
+
+    #[test]
+    fn visit_reports_whether_history_changed() {
+        let mut h = History::new(8);
+        assert!(h.visit("https://a.com"));
+        assert!(!h.visit("https://a.com"));
+        assert!(h.visit("https://b.com"));
+    }
+
+    #[test]
+    fn tab_count_is_bounded() {
+        let mut t = TabSet::new("https://a.com", 8);
+        for i in 0..TAB_CAP + 10 {
+            t.open(format!("https://e{i}.com"));
+        }
+        assert_eq!(t.len(), TAB_CAP);
+        assert_eq!(t.active(), TAB_CAP - 1);
+        assert_eq!(t.open("https://overflow.com"), TAB_CAP - 1);
+        assert_eq!(t.len(), TAB_CAP);
     }
 }
