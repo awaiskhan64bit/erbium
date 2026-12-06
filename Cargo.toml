@@ -1,10 +1,10 @@
 [package]
-name = "oxidebrowser"
-version = "0.1.0"
+name = "erbium"
+version = "0.2.0"
 edition = "2021"
 description = "A RAM-lean browser shell written in Rust, rendering with the Chromium engine"
 license = "MIT"
-repository = "https://github.com/awais/oxidebrowser"
+repository = "https://github.com/awaiskhan64bit/erbium"
 
 [dependencies]
 wry = "0.58"

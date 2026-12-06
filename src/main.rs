@@ -1,4 +1,4 @@
-//! oxidebrowser: a RAM-lean browser shell written in Rust.
+//! erbium: a RAM-lean browser shell written in Rust.
 //!
 //! Hybrid by design: Rust owns the process, window, tabs, toolbar protocol,
 //! navigation and history (the shell). Chromium (via WebView2) does one job
@@ -190,7 +190,7 @@ fn main() {
 
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
-        .with_title("oxidebrowser")
+        .with_title("Erbium")
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
         .build(&event_loop)
         .expect("failed to create window");

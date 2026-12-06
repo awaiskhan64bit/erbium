@@ -1,6 +1,6 @@
 # Porting the engine to Rust, one step at a time
 
-This document is honest about what Oxide is and what a real engine-side Rust migration would look like. It is also the map for where the RAM actually goes.
+This document is honest about what Erbium is and what a real engine-side Rust migration would look like. It is also the map for where the RAM actually goes.
 
 ## Ground truth
 
