@@ -37,6 +37,34 @@ const CONTENT_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
 /// Page content may only ask to open a link, and only a sane-sized one.
 const MAX_LINK_URL: usize = 64 * 1024;
 
+/// Chromium runtime switches that trim RAM and background work. Both WebViews
+/// share one WebView2 environment, so both pass this identical string: wry
+/// replaces its defaults with it, hence the three defaults are re-added.
+#[cfg(target_os = "windows")]
+const BROWSER_ARGS: &str = concat!(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+    // V8 old-space cap: normal pages stay well below 1 GiB, runaway ones GC early.
+    " --js-flags=--max-old-space-size=1024",
+    // Media starts only after a click, so no autoplay decoders or buffers.
+    " --autoplay-policy=user-gesture-required",
+    // No background update pings, metrics or component downloads.
+    " --disable-background-networking",
+    " --disable-component-update",
+);
+
+/// Apply the engine switches on Windows, where the WebView2 backend lives.
+fn with_browser_args(builder: WebViewBuilder) -> WebViewBuilder {
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_additional_browser_args(BROWSER_ARGS)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
+    }
+}
+
 struct Flags {
     url: Option<String>,
     private: bool,
@@ -315,7 +343,7 @@ fn main() {
 
     let toolbar = {
         let shell = Rc::clone(&shell);
-        WebViewBuilder::new_with_web_context(&mut web_context)
+        with_browser_args(WebViewBuilder::new_with_web_context(&mut web_context))
             .with_html(TOOLBAR_HTML)
             .with_background_color(TOOLBAR_BG)
             .with_bounds(rect(0.0, 0.0, w, toolbar_h))
@@ -329,8 +357,9 @@ fn main() {
         let shell_for_load = Rc::clone(&shell);
         let shell_for_title = Rc::clone(&shell);
         let shell_for_links = Rc::clone(&shell);
-        let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_url(&start)
+        let mut builder =
+            with_browser_args(WebViewBuilder::new_with_web_context(&mut web_context))
+                .with_url(&start)
             .with_background_color(CONTENT_BG)
             .with_bounds(rect(0.0, toolbar_h, w, h - toolbar_h))
             .with_devtools(flags.devtools)
