@@ -45,6 +45,8 @@ pub struct History {
     cap: usize,
 }
 
+// Used by the unit tests today and by the toolbar/history UI next.
+#[allow(dead_code)]
 impl History {
     pub fn new(cap: usize) -> Self {
         Self {

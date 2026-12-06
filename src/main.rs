@@ -9,10 +9,9 @@ use std::cell::RefCell;
 use std::env;
 use std::rc::Rc;
 
-use tao::application::ApplicationHandler;
-use tao::event::WindowEvent;
-use tao::event_loop::{ActiveEventLoop, EventLoop};
-use tao::window::{Window, WindowId};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoop};
+use tao::window::WindowBuilder;
 use wry::{NewWindowResponse, PageLoadEvent, WebViewBuilder};
 
 use browser::{normalize_url, History, HOME_PAGE};
@@ -42,66 +41,52 @@ fn parse_flags() -> Flags {
     flags
 }
 
-struct App {
-    window: Option<Window>,
-    webview: Option<wry::WebView>,
-    history: Rc<RefCell<History>>,
-    flags: Flags,
-}
-
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let start = self
-            .flags
-            .url
-            .as_deref()
-            .map(normalize_url)
-            .unwrap_or_else(|| HOME_PAGE.to_string());
-        self.history.borrow_mut().visit(start.clone());
-
-        let window = event_loop
-            .create_window(
-                Window::default_attributes()
-                    .with_title("oxidebrowser")
-                    .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0)),
-            )
-            .expect("failed to create window");
-
-        let history = Rc::clone(&self.history);
-        let mut builder = WebViewBuilder::new()
-            .with_url(&start)
-            .with_devtools(self.flags.devtools)
-            // Less memory and fewer surprises: no form autofill, no popups.
-            .with_general_autofill_enabled(false)
-            .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
-            .with_on_page_load_handler(move |event, url| {
-                if matches!(event, PageLoadEvent::Finished) {
-                    history.borrow_mut().visit(url);
-                }
-            });
-
-        if self.flags.private {
-            builder = builder.with_incognito(true);
-        }
-
-        self.webview = Some(builder.build(&window).expect("failed to create webview"));
-        self.window = Some(window);
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if matches!(event, WindowEvent::CloseRequested) {
-            event_loop.exit();
-        }
-    }
-}
-
 fn main() {
-    let event_loop = EventLoop::new().expect("failed to create event loop");
-    let mut app = App {
-        window: None,
-        webview: None,
-        history: Rc::new(RefCell::new(History::new(HISTORY_CAP))),
-        flags: parse_flags(),
-    };
-    event_loop.run_app(&mut app).expect("event loop failed");
+    let flags = parse_flags();
+    let start = flags
+        .url
+        .as_deref()
+        .map(normalize_url)
+        .unwrap_or_else(|| HOME_PAGE.to_string());
+
+    let history = Rc::new(RefCell::new(History::new(HISTORY_CAP)));
+    history.borrow_mut().visit(start.clone());
+
+    let event_loop = EventLoop::new();
+    let window = WindowBuilder::new()
+        .with_title("oxidebrowser")
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 800.0))
+        .build(&event_loop)
+        .expect("failed to create window");
+
+    let history_for_pages = Rc::clone(&history);
+    let mut builder = WebViewBuilder::new()
+        .with_url(&start)
+        .with_devtools(flags.devtools)
+        // Less memory and fewer surprises: no form autofill, no popups.
+        .with_general_autofill_enabled(false)
+        .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, PageLoadEvent::Finished) {
+                history_for_pages.borrow_mut().visit(url);
+            }
+        });
+
+    if flags.private {
+        builder = builder.with_incognito(true);
+    }
+
+    // Kept alive for the lifetime of the loop: `run` never returns.
+    let _webview = builder.build(&window).expect("failed to create webview");
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control_flow = ControlFlow::Exit;
+        }
+    });
 }

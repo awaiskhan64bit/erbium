@@ -48,6 +48,17 @@ cargo build --release
 cargo test
 ```
 
+### Windows without MSVC
+
+No Visual Studio Build Tools? The GNU toolchain works with the linker bundled in Rust:
+
+```
+rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+rustup default stable-x86_64-pc-windows-gnu
+```
+
+`.cargo/config.toml` pins `linker = "rust-lld"` for that target. No system-wide install needed.
+
 ## Usage
 
 ```
