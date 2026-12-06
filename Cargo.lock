@@ -456,6 +456,8 @@ version = "0.3.0"
 dependencies = [
  "scraper",
  "tao",
+ "webview2-com",
+ "windows-core",
  "wry",
 ]
 

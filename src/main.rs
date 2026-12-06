@@ -155,13 +155,14 @@ fn apply_bounds(shell: &Shell, toolbar: Rect, content: Rect) {
     }
 }
 
-/// Show or hide both WebViews.
+/// Show or hide both WebViews. Hiding suspends them (WebView2's sleeping-tab
+/// mechanism) so the OS can reclaim renderer memory; showing auto-resumes.
 fn set_webviews_visible(shell: &Shell, visible: bool) {
     if let Some(webview) = shell.content.borrow().as_ref() {
-        let _ = webview.set_visible(visible);
+        set_webview_visible(webview, visible);
     }
     if let Some(webview) = shell.toolbar.borrow().as_ref() {
-        let _ = webview.set_visible(visible);
+        set_webview_visible(webview, visible);
     }
 }
 
@@ -175,6 +176,43 @@ fn set_webviews_memory_low(shell: &Shell, low: bool) {
         set_memory_level(webview, low);
     }
 }
+
+fn set_webview_visible(webview: &WebView, visible: bool) {
+    let _ = webview.set_visible(visible);
+    if visible {
+        // A visible WebView resumes on its own and restores Normal.
+        set_memory_level(webview, false);
+    } else {
+        try_suspend(webview);
+        // Ignored while suspended: this only applies if suspension was refused.
+        set_memory_level(webview, true);
+    }
+}
+
+/// WebView2's sleeping-tab mechanism: with the view invisible, `TrySuspend`
+/// pauses timers and animations and lets the OS reclaim renderer memory. wry
+/// 0.58 does not wrap it, but hands out the raw `ICoreWebView2`, and the
+/// `ICoreWebView2_3` interface has it.
+#[cfg(target_os = "windows")]
+fn try_suspend(webview: &WebView) {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler,
+    };
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    let Ok(core) = webview.webview().cast::<ICoreWebView2_3>() else {
+        return;
+    };
+    // Suspension is best effort; a refused one leaves the low memory target.
+    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+    unsafe {
+        let _ = core.TrySuspend(&handler);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn try_suspend(_webview: &WebView) {}
 
 fn set_memory_level(webview: &WebView, low: bool) {
     #[cfg(target_os = "windows")]
