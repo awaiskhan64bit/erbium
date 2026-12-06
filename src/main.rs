@@ -24,6 +24,9 @@ use ui::{LINK_INIT_SCRIPT, TOOLBAR_HTML};
 /// Toolbar strip height in logical pixels.
 const TOOLBAR_H: f64 = 72.0;
 
+/// Page content may only ask to open a link, and only a sane-sized one.
+const MAX_LINK_URL: usize = 64 * 1024;
+
 struct Flags {
     url: Option<String>,
     private: bool,
@@ -251,7 +254,14 @@ fn main() {
             .with_permission_handler(|_kind| wry::PermissionResponse::Deny)
             .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
             .with_initialization_script(LINK_INIT_SCRIPT)
-            .with_ipc_handler(move |req| handle_ipc(&shell_for_links, req.body()))
+            .with_ipc_handler(move |req| {
+                // Page content is untrusted: it may only ask to open a link.
+                if let Some(url) = req.body().strip_prefix("openlink ") {
+                    if url.len() <= MAX_LINK_URL {
+                        open_link(&shell_for_links, url);
+                    }
+                }
+            })
             .with_on_page_load_handler(move |event, url| {
                 if !matches!(event, PageLoadEvent::Finished) {
                     return;
