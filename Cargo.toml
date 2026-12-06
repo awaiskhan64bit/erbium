@@ -9,6 +9,7 @@ repository = "https://github.com/awaiskhan64bit/erbium"
 [dependencies]
 wry = "0.58"
 tao = "0.38"
+scraper = "0.29"
 
 [profile.release]
 lto = true

@@ -6,6 +6,7 @@
 //! engine-side Rust migration would look like, step by step.
 
 mod browser;
+mod reader;
 mod ui;
 mod webview2;
 
@@ -23,7 +24,7 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBu
 use browser::{
     is_web_url, normalize_url, shorten_title, TabSet, HISTORY_CAP, HOME_PAGE,
 };
-use ui::{LINK_INIT_SCRIPT, TOOLBAR_HTML};
+use ui::{reader_error_script, reader_overlay_script, LINK_INIT_SCRIPT, TOOLBAR_HTML};
 
 /// Toolbar strip height in logical pixels.
 const TOOLBAR_H: f64 = 72.0;
@@ -223,6 +224,40 @@ fn open_link(shell: &Rc<Shell>, url: &str) {
     load(shell, url);
 }
 
+/// Ask the page for its HTML. The injected collector enforces the same cap
+/// before posting, so an oversized document is rejected before it crosses IPC.
+fn request_reader(shell: &Rc<Shell>) {
+    if let Some(content) = shell.content.borrow().as_ref() {
+        let _ = content.evaluate_script(&format!(
+            "window.__erbiumReader && window.__erbiumReader({});",
+            reader::READER_HTML_CAP
+        ));
+    }
+}
+
+fn show_reader(shell: &Rc<Shell>, html: &str) {
+    let article = if html.len() > reader::READER_HTML_CAP {
+        None
+    } else {
+        reader::extract_article(html)
+    };
+    let script = match article {
+        Some(article) => reader_overlay_script(&article),
+        None => reader_error_script("Reader mode could not find an article on this page."),
+    };
+    if let Some(content) = shell.content.borrow().as_ref() {
+        let _ = content.evaluate_script(&script);
+    }
+}
+
+fn show_reader_error(shell: &Rc<Shell>, message: &str) {
+    // The page can send this message, so bound what gets embedded in a script.
+    let message = message.chars().take(160).collect::<String>();
+    if let Some(content) = shell.content.borrow().as_ref() {
+        let _ = content.evaluate_script(&reader_error_script(&message));
+    }
+}
+
 fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
     let (cmd, arg) = msg.split_once(' ').unwrap_or((msg, ""));
     match cmd {
@@ -273,6 +308,9 @@ fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
                 let _ = content.reload();
             }
         }
+        "reader" => request_reader(shell),
+        "readerhtml" => show_reader(shell, arg),
+        "readererror" => show_reader_error(shell, arg),
         _ => {}
     }
 }
