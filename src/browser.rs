@@ -1,10 +1,14 @@
-//! Pure browser logic, no UI and no engine: URL handling and bounded history.
+//! Pure browser logic, no UI and no engine: URL handling, bounded history, tabs.
 //! Everything here is unit-testable without a window.
 
-pub const HOME_PAGE: &str = "https://duckduckgo.com";
+pub const HOME_PAGE: &str = "https://www.google.com";
+pub const SEARCH_PREFIX: &str = "https://www.google.com/search?q=";
+
+/// RAM policy: remember a few hundred URLs per tab at most, never unbounded.
+pub const HISTORY_CAP: usize = 256;
 
 /// Turn whatever the user typed into something a webview can load.
-/// Bare domains get `https://`, anything with a space (or no dot) becomes a search.
+/// Bare domains get `https://`, anything with a space (or no dot) becomes a Google search.
 pub fn normalize_url(input: &str) -> String {
     let s = input.trim();
     if s.is_empty() {
@@ -19,7 +23,11 @@ pub fn normalize_url(input: &str) -> String {
     if !s.contains(' ') && (s.contains('.') || local) {
         return format!("https://{s}");
     }
-    format!("https://duckduckgo.com/?q={}", percent_encode(s))
+    search(s)
+}
+
+pub fn search(query: &str) -> String {
+    format!("{SEARCH_PREFIX}{}", percent_encode(query))
 }
 
 fn percent_encode(input: &str) -> String {
@@ -45,8 +53,7 @@ pub struct History {
     cap: usize,
 }
 
-// Used by the unit tests today and by the toolbar/history UI next.
-#[allow(dead_code)]
+#[allow(dead_code)] // len/is_empty are used by tests today and the toolbar next
 impl History {
     pub fn new(cap: usize) -> Self {
         Self {
@@ -97,6 +104,113 @@ impl History {
     }
 }
 
+/// One logical tab. It owns its own bounded history, not its own engine view:
+/// all tabs share a single webview, so opening tabs costs kilobytes, not megabytes.
+#[derive(Debug)]
+pub struct Tab {
+    pub title: String,
+    history: History,
+}
+
+impl Tab {
+    pub fn new(url: impl Into<String>, cap: usize) -> Self {
+        let mut history = History::new(cap);
+        history.visit(url);
+        Self {
+            title: String::new(),
+            history,
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        self.history.current().unwrap_or(HOME_PAGE)
+    }
+
+    pub fn visit(&mut self, url: impl Into<String>) {
+        self.history.visit(url);
+    }
+
+    pub fn back(&mut self) -> Option<&str> {
+        self.history.back()
+    }
+
+    pub fn forward(&mut self) -> Option<&str> {
+        self.history.forward()
+    }
+}
+
+/// The tab set: always at least one tab, active index always valid.
+#[derive(Debug)]
+pub struct TabSet {
+    tabs: Vec<Tab>,
+    active: usize,
+    cap: usize,
+}
+
+#[allow(dead_code)]
+impl TabSet {
+    pub fn new(start: impl Into<String>, cap: usize) -> Self {
+        Self {
+            tabs: vec![Tab::new(start, cap)],
+            active: 0,
+            cap,
+        }
+    }
+
+    /// Open a tab and make it active. Returns its id.
+    pub fn open(&mut self, url: impl Into<String>) -> usize {
+        self.tabs.push(Tab::new(url, self.cap));
+        self.active = self.tabs.len() - 1;
+        self.active
+    }
+
+    /// Close a tab. The last remaining tab is never closed.
+    /// Returns true if the closed tab was the active one.
+    pub fn close(&mut self, id: usize) -> bool {
+        if self.tabs.len() <= 1 || id >= self.tabs.len() {
+            return false;
+        }
+        let was_active = id == self.active;
+        self.tabs.remove(id);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if id < self.active {
+            self.active -= 1;
+        }
+        was_active
+    }
+
+    pub fn activate(&mut self, id: usize) {
+        if id < self.tabs.len() {
+            self.active = id;
+        }
+    }
+
+    pub fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,10 +227,10 @@ mod tests {
     }
 
     #[test]
-    fn spaces_become_a_search() {
+    fn spaces_become_a_google_search() {
         assert_eq!(
             normalize_url("rust browser"),
-            "https://duckduckgo.com/?q=rust+browser"
+            "https://www.google.com/search?q=rust+browser"
         );
     }
 
@@ -171,5 +285,52 @@ mod tests {
         h.visit("https://a.com");
         h.visit("https://a.com");
         assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn opening_tabs_activates_the_new_one() {
+        let mut t = TabSet::new("https://a.com", 8);
+        assert_eq!(t.open("https://b.com"), 1);
+        assert_eq!(t.active(), 1);
+        assert_eq!(t.active_tab().url(), "https://b.com");
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn closing_the_active_tab_falls_back() {
+        let mut t = TabSet::new("https://a.com", 8);
+        t.open("https://b.com");
+        t.open("https://c.com");
+        assert!(t.close(2));
+        assert_eq!(t.active(), 1);
+        assert_eq!(t.active_tab().url(), "https://b.com");
+    }
+
+    #[test]
+    fn closing_a_tab_before_the_active_one_keeps_the_same_tab_active() {
+        let mut t = TabSet::new("https://a.com", 8);
+        t.open("https://b.com");
+        t.open("https://c.com");
+        assert!(!t.close(0));
+        assert_eq!(t.active(), 1);
+        assert_eq!(t.active_tab().url(), "https://c.com");
+    }
+
+    #[test]
+    fn the_last_tab_cannot_be_closed() {
+        let mut t = TabSet::new("https://a.com", 8);
+        assert!(!t.close(0));
+        assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn each_tab_keeps_its_own_history() {
+        let mut t = TabSet::new("https://a.com", 8);
+        t.open("https://b.com");
+        t.active_tab_mut().visit("https://b2.com");
+        t.activate(0);
+        assert_eq!(t.active_tab().url(), "https://a.com");
+        t.activate(1);
+        assert_eq!(t.active_tab_mut().back(), Some("https://b.com"));
     }
 }

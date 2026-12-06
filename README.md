@@ -2,7 +2,14 @@
 
 A RAM-lean browser shell written in Rust. Chromium renders the web; Rust runs everything else.
 
-Not a Chromium rewrite. Chromium is ~35M lines of C++ and the engine itself stays where it is (WebView2 on Windows). What Oxide owns in Rust is the whole shell around it: process, window, navigation, history, and the resource policy that keeps memory small.
+Not a Chromium rewrite. Chromium is ~35M lines of C++ and the engine itself stays where it is (WebView2 on Windows). What Oxide owns in Rust is the whole shell around it: process, window, tabs, toolbar, navigation, history, and the resource policy that keeps memory small.
+
+## Features (v0.2)
+
+- Toolbar with address/search bar and back/forward/reload, drawn by a local HTML page whose state lives in Rust (IPC, no framework).
+- Multi-tab management in Rust: every tab has its own bounded history, but all tabs share one engine view, so opening tabs costs kilobytes, not renderer processes.
+- Google as the search engine: anything that is not a URL becomes a Google search.
+- Shortcuts: none yet, the toolbar buttons do the work.
 
 ## Architecture
 
