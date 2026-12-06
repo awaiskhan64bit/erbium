@@ -11,13 +11,14 @@ mod webview2;
 
 use std::cell::RefCell;
 use std::env;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use tao::dpi::{PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::WindowBuilder;
-use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 use browser::{
     is_web_url, normalize_url, shorten_title, TabSet, HISTORY_CAP, HOME_PAGE,
@@ -73,6 +74,16 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
         position: PhysicalPosition::new(x.round() as i32, y.round() as i32).into(),
         size: PhysicalSize::new(w.max(1.0).round() as u32, h.max(1.0).round() as u32).into(),
     }
+}
+
+/// Erbium's own WebView2 profile, so it never fights another app over the
+/// shared one (the "Class not registered" failure mode).
+fn webview2_data_dir() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("erbium")
+        .join("webview2")
 }
 
 /// Physical bounds for (toolbar, content), or `None` when the window has no
@@ -292,6 +303,9 @@ fn main() {
         (s.width as f64, s.height as f64)
     };
 
+    // Both webviews share one environment: one Chromium runtime, one profile.
+    let mut web_context = WebContext::new(Some(webview2_data_dir()));
+
     let shell = Rc::new(Shell {
         tabs: RefCell::new(TabSet::new(start.as_str(), HISTORY_CAP)),
         toolbar: RefCell::new(None),
@@ -301,7 +315,7 @@ fn main() {
 
     let toolbar = {
         let shell = Rc::clone(&shell);
-        WebViewBuilder::new()
+        WebViewBuilder::new_with_web_context(&mut web_context)
             .with_html(TOOLBAR_HTML)
             .with_background_color(TOOLBAR_BG)
             .with_bounds(rect(0.0, 0.0, w, toolbar_h))
@@ -315,15 +329,14 @@ fn main() {
         let shell_for_load = Rc::clone(&shell);
         let shell_for_title = Rc::clone(&shell);
         let shell_for_links = Rc::clone(&shell);
-        let mut builder = WebViewBuilder::new()
+        let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_url(&start)
             .with_background_color(CONTENT_BG)
             .with_bounds(rect(0.0, toolbar_h, w, h - toolbar_h))
             .with_devtools(flags.devtools)
-            // Less memory and fewer surprises: no autoplaying media, no form
-            // autofill, no popups, no zoom state, and page permission
-            // requests are denied.
-            .with_autoplay(false)
+            // Less memory and fewer surprises: no form autofill, no popups,
+            // no zoom state, and page permission requests are denied.
+            // (with_autoplay(false) breaks webview creation on wry 0.58.2 + WebView2, left out.)
             .with_general_autofill_enabled(false)
             .with_hotkeys_zoom(false)
             .with_permission_handler(|_kind| wry::PermissionResponse::Deny)
