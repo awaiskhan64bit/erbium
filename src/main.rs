@@ -7,6 +7,7 @@
 
 mod browser;
 mod ui;
+mod webview2;
 
 use std::cell::RefCell;
 use std::env;
@@ -190,6 +191,9 @@ fn handle_ipc(shell: &Rc<Shell>, msg: String) {
 
 fn main() {
     let flags = parse_flags();
+    // The engine is the one thing erbium cannot run without; check it before
+    // any window work so a missing runtime is a clear message, not a panic.
+    webview2::warn_if_missing();
     let start = flags
         .url
         .as_deref()
