@@ -42,10 +42,12 @@ const MAX_LINK_URL: usize = 64 * 1024;
 
 /// Chromium runtime switches that trim RAM and background work. Both WebViews
 /// share one WebView2 environment, so both pass this identical string: wry
-/// replaces its defaults with it, hence the three defaults are re-added.
+/// replaces its defaults with it, hence the three ms* defaults are re-added.
 #[cfg(target_os = "windows")]
 const BROWSER_ARGS: &str = concat!(
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+    // BackForwardCache is dead weight: history lives in Rust and back/forward
+    // are plain load_url calls, so a cached page is never restored.
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache",
     // V8 old-space cap: normal pages stay well below 1 GiB, runaway ones GC early.
     " --js-flags=--max-old-space-size=1024",
     // Media starts only after a click, so no autoplay decoders or buffers.
@@ -153,16 +155,24 @@ fn apply_bounds(shell: &Shell, toolbar: Rect, content: Rect) {
     }
 }
 
-/// Show or hide both WebViews. Hidden WebViews also get the low memory target,
-/// which is a WebView2-only knob.
+/// Show or hide both WebViews.
 fn set_webviews_visible(shell: &Shell, visible: bool) {
     if let Some(webview) = shell.content.borrow().as_ref() {
         let _ = webview.set_visible(visible);
-        set_memory_level(webview, !visible);
     }
     if let Some(webview) = shell.toolbar.borrow().as_ref() {
         let _ = webview.set_visible(visible);
-        set_memory_level(webview, !visible);
+    }
+}
+
+/// Set the low memory target on both WebViews. WebView2 trims caches and
+/// background work while the app is hidden or inactive; Normal restores it.
+fn set_webviews_memory_low(shell: &Shell, low: bool) {
+    if let Some(webview) = shell.content.borrow().as_ref() {
+        set_memory_level(webview, low);
+    }
+    if let Some(webview) = shell.toolbar.borrow().as_ref() {
+        set_memory_level(webview, low);
     }
 }
 
@@ -473,6 +483,7 @@ fn main() {
     if flags.mem {
         mem::report();
     }
+    let mut focused = true;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = match next_mem {
@@ -490,6 +501,15 @@ fn main() {
                 ..
             } => *control_flow = ControlFlow::Exit,
             Event::WindowEvent {
+                event: WindowEvent::Focused(is_focused),
+                ..
+            } => {
+                focused = is_focused;
+                // WebView2's Low target is meant for inactive apps: trim caches
+                // while another window has focus, restore Normal on focus.
+                set_webviews_memory_low(&shell, hidden || !focused);
+            }
+            Event::WindowEvent {
                 event: WindowEvent::Resized(size),
                 ..
             } => {
@@ -498,6 +518,7 @@ fn main() {
                     // memory target until the window comes back.
                     if !hidden {
                         set_webviews_visible(&shell, false);
+                        set_webviews_memory_low(&shell, true);
                         hidden = true;
                     }
                     last_size = None;
@@ -506,6 +527,7 @@ fn main() {
                         apply_bounds(&shell, toolbar, content);
                         if hidden {
                             set_webviews_visible(&shell, true);
+                            set_webviews_memory_low(&shell, !focused);
                             hidden = false;
                         }
                         last_size = Some((size.width, size.height));
