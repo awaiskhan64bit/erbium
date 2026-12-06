@@ -61,3 +61,20 @@ window.render = state => {
 send('ready');
 </script></body></html>
 "#;
+
+/// Injected into every page. Rust owns the policy: links that want a new window
+/// become IPC messages, and Rust decides whether to open them as tabs.
+pub const LINK_INIT_SCRIPT: &str = r#"
+(() => {
+  const open = url => { try { window.ipc.postMessage('openlink ' + url); } catch (e) {} };
+  addEventListener('click', e => {
+    const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    if (a.target === '_blank' || e.ctrlKey || e.metaKey || e.shiftKey) {
+      e.preventDefault();
+      open(a.href);
+    }
+  }, true);
+  window.open = url => { if (url) open(String(url)); return null; };
+})();
+"#;

@@ -18,8 +18,8 @@ use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::WindowBuilder;
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
-use browser::{normalize_url, TabSet, HISTORY_CAP, HOME_PAGE};
-use ui::TOOLBAR_HTML;
+use browser::{is_web_url, normalize_url, shorten_title, TabSet, HISTORY_CAP, HOME_PAGE};
+use ui::{LINK_INIT_SCRIPT, TOOLBAR_HTML};
 
 /// Toolbar strip height in logical pixels.
 const TOOLBAR_H: f64 = 72.0;
@@ -126,6 +126,14 @@ fn handle_ipc(shell: &Rc<Shell>, msg: String) {
     match cmd {
         "ready" => push_state(shell),
         "navigate" => navigate(shell, normalize_url(arg)),
+        "openlink" => {
+            if is_web_url(arg) {
+                let url = arg.to_string();
+                shell.tabs.borrow_mut().open(url.clone());
+                push_state(shell);
+                load(shell, &url);
+            }
+        }
         "newtab" => {
             shell.tabs.borrow_mut().open(HOME_PAGE);
             push_state(shell);
@@ -221,13 +229,19 @@ fn main() {
     let content = {
         let shell_for_load = Rc::clone(&shell);
         let shell_for_title = Rc::clone(&shell);
+        let shell_for_links = Rc::clone(&shell);
         let mut builder = WebViewBuilder::new()
             .with_url(&start)
             .with_bounds(rect(0.0, toolbar_h, w, h - toolbar_h))
             .with_devtools(flags.devtools)
-            // Less memory and fewer surprises: no form autofill, no popups.
+            // Less memory and fewer surprises: no form autofill, no popups,
+            // no zoom state, and page permission requests are denied.
             .with_general_autofill_enabled(false)
+            .with_hotkeys_zoom(false)
+            .with_permission_handler(|_kind| wry::PermissionResponse::Deny)
             .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
+            .with_initialization_script(LINK_INIT_SCRIPT)
+            .with_ipc_handler(move |req| handle_ipc(&shell_for_links, req.body().to_string()))
             .with_on_page_load_handler(move |event, url| {
                 if matches!(event, PageLoadEvent::Finished) {
                     shell_for_load
@@ -239,7 +253,7 @@ fn main() {
                 }
             })
             .with_document_title_changed_handler(move |title| {
-                shell_for_title.tabs.borrow_mut().active_tab_mut().title = title;
+                shell_for_title.tabs.borrow_mut().active_tab_mut().title = shorten_title(&title);
                 push_state(&shell_for_title);
             });
         if flags.private {

@@ -7,6 +7,9 @@ pub const SEARCH_PREFIX: &str = "https://www.google.com/search?q=";
 /// RAM policy: remember a few hundred URLs per tab at most, never unbounded.
 pub const HISTORY_CAP: usize = 256;
 
+/// RAM policy: page titles can be arbitrarily long; keep a display-sized prefix.
+pub const TITLE_CAP: usize = 120;
+
 /// Turn whatever the user typed into something a webview can load.
 /// Bare domains get `https://`, anything with a space (or no dot) becomes a Google search.
 pub fn normalize_url(input: &str) -> String {
@@ -28,6 +31,18 @@ pub fn normalize_url(input: &str) -> String {
 
 pub fn search(query: &str) -> String {
     format!("{SEARCH_PREFIX}{}", percent_encode(query))
+}
+
+/// Keep only a display-sized prefix of a page title (char-safe), trimmed.
+pub fn shorten_title(title: &str) -> String {
+    title.chars().take(TITLE_CAP).collect::<String>().trim().to_string()
+}
+
+/// Only real web URLs are allowed to be opened from page content.
+/// Blocks javascript:, file:, data: and anything with whitespace.
+pub fn is_web_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    (u.starts_with("https://") || u.starts_with("http://")) && !u.chars().any(|c| c.is_whitespace())
 }
 
 fn percent_encode(input: &str) -> String {
@@ -332,5 +347,21 @@ mod tests {
         assert_eq!(t.active_tab().url(), "https://a.com");
         t.activate(1);
         assert_eq!(t.active_tab_mut().back(), Some("https://b.com"));
+    }
+
+    #[test]
+    fn titles_are_capped() {
+        let long = "a".repeat(500);
+        assert_eq!(shorten_title(&long).chars().count(), TITLE_CAP);
+        assert_eq!(shorten_title("  hello  "), "hello");
+    }
+
+    #[test]
+    fn only_web_urls_open_from_links() {
+        assert!(is_web_url("https://example.com"));
+        assert!(is_web_url("http://localhost:3000"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url("file:///C:/secret"));
+        assert!(!is_web_url("https://example.com/a b"));
     }
 }
