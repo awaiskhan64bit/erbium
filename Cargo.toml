@@ -10,6 +10,8 @@ repository = "https://github.com/awaiskhan64bit/erbium"
 wry = "0.58"
 tao = "0.38"
 scraper = "0.29"
+# Layout/paint prototype (src/miniengine.rs), reachable with --miniengine.
+html5ever = "0.40"
 
 # Raw WebView2 COM access (TrySuspend/Resume), already in wry's tree on Windows.
 [target.'cfg(windows)'.dependencies]

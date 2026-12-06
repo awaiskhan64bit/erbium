@@ -7,6 +7,7 @@
 
 mod browser;
 mod mem;
+mod miniengine;
 mod reader;
 mod ui;
 mod webview2;
@@ -75,6 +76,9 @@ struct Flags {
     private: bool,
     devtools: bool,
     mem: bool,
+    /// Debug flag: render an HTML file with the mini engine instead of
+    /// starting the WebView shell.
+    miniengine: Option<String>,
 }
 
 fn parse_flags() -> Flags {
@@ -87,12 +91,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Flags {
         private: false,
         devtools: false,
         mem: false,
+        miniengine: None,
     };
-    for arg in args {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--private" | "-p" => flags.private = true,
             "--devtools" => flags.devtools = true,
             "--mem" => flags.mem = true,
+            "--miniengine" => flags.miniengine = args.next(),
             _ => flags.url = Some(arg),
         }
     }
@@ -408,6 +415,18 @@ fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
 
 fn main() {
     let flags = parse_flags();
+    // Debug path: the mini engine is a self-contained prototype and must not
+    // touch the window or WebView2 at all.
+    if let Some(path) = flags.miniengine.as_deref() {
+        match miniengine::render_file(std::path::Path::new(path)) {
+            Ok(output) => println!("miniengine: wrote {}", output.display()),
+            Err(err) => {
+                eprintln!("miniengine: {path}: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     // The engine is the one thing erbium cannot run without; check it before
     // any window work so a missing runtime is a clear message, not a panic.
     webview2::warn_if_missing();
