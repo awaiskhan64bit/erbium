@@ -48,12 +48,18 @@ const MAX_LINK_URL: usize = 64 * 1024;
 
 /// Chromium runtime switches that trim RAM and background work. Both WebViews
 /// share one WebView2 environment, so both pass this identical string: wry
-/// replaces its defaults with it, hence the three ms* defaults are re-added.
+/// replaces its defaults with it, hence the ms* defaults are re-added.
 #[cfg(target_os = "windows")]
 const BROWSER_ARGS: &str = concat!(
-    // BackForwardCache is dead weight: history lives in Rust and back/forward
-    // are plain load_url calls, so a cached page is never restored.
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache",
+    // ms* are wry defaults; BackForwardCache is dead weight because history
+    // lives in Rust and back/forward are plain load_url calls.
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,",
+    // No warm spare renderer kept alive for the next navigation.
+    "SpareRendererForSitePerProcess,",
+    // Cast discovery and the translate UI are unused by this shell.
+    "MediaRouter,Translate",
+    // Chromium's low-memory profile: smaller caches, raster and V8 budgets.
+    " --enable-low-end-device-mode",
     // V8 old-space cap: normal pages stay well below 1 GiB, runaway ones GC early.
     " --js-flags=--max-old-space-size=1024",
     // Media starts only after a click, so no autoplay decoders or buffers.
@@ -531,7 +537,7 @@ fn main() {
         if flags.private {
             builder = builder.with_incognito(true);
         }
-        builder
+        with_browser_args(builder)
             .build_as_child(&window)
             .expect("failed to create content webview")
     };
@@ -701,5 +707,25 @@ mod tests {
         let flags = parse_args(Vec::<String>::new());
         assert!(flags.url.is_none());
         assert!(!flags.mem && !flags.private && !flags.devtools);
+    }
+
+    /// wry drops its defaults when browser args are set, and a few Chromium
+    /// switches would quietly trade security or stability for RAM.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn browser_args_keep_wry_defaults_and_avoid_dangerous_switches() {
+        for keep in ["msWebOOUI", "msPdfOOUI", "msSmartScreenProtection"] {
+            assert!(BROWSER_ARGS.contains(keep), "missing wry default: {keep}");
+        }
+        for banned in [
+            "--single-process",
+            "--no-sandbox",
+            "--disable-gpu ",
+            "--disable-site-isolation-trials",
+            "--renderer-process-limit",
+            "--process-per-site",
+        ] {
+            assert!(!BROWSER_ARGS.contains(banned), "banned switch: {banned}");
+        }
     }
 }
