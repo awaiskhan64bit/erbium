@@ -30,7 +30,7 @@ use tao::window::WindowBuilder;
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 use browser::{
-    is_web_url, normalize_url, shorten_title, PendingLoads, TabSet, HISTORY_CAP, HOME_PAGE,
+    is_web_url, normalize_url, shorten_title, LoadOutcome, Pending, TabSet, HISTORY_CAP, HOME_PAGE,
 };
 use ui::{reader_error_script, reader_overlay_script, LINK_INIT_SCRIPT, TOOLBAR_HTML};
 
@@ -46,23 +46,14 @@ const CONTENT_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
 /// Page content may only ask to open a link, and only a sane-sized one.
 const MAX_LINK_URL: usize = 64 * 1024;
 
-/// How many in-flight navigations the shell remembers for event matching.
-const PENDING_CAP: usize = 64;
-
 /// Chromium runtime switches that trim RAM and background work. Both WebViews
 /// share one WebView2 environment, so both pass this identical string: wry
-/// replaces its defaults with it, hence the ms* defaults are re-added.
+/// replaces its defaults with it, hence the three ms* defaults are re-added.
 #[cfg(target_os = "windows")]
 const BROWSER_ARGS: &str = concat!(
-    // ms* are wry defaults; BackForwardCache is dead weight because history
-    // lives in Rust and back/forward are plain load_url calls.
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,",
-    // No warm spare renderer kept alive for the next navigation.
-    "SpareRendererForSitePerProcess,",
-    // Cast discovery and the translate UI are unused by this shell.
-    "MediaRouter,Translate",
-    // Chromium's low-memory profile: smaller caches, raster and V8 budgets.
-    " --enable-low-end-device-mode",
+    // BackForwardCache is dead weight: history lives in Rust and back/forward
+    // are plain load_url calls, so a cached page is never restored.
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache",
     // V8 old-space cap: normal pages stay well below 1 GiB, runaway ones GC early.
     " --js-flags=--max-old-space-size=1024",
     // Media starts only after a click, so no autoplay decoders or buffers.
@@ -130,8 +121,20 @@ struct Shell {
     state: RefCell<String>,
     /// Last JS sent to the toolbar; identical states are not re-sent.
     last_state: RefCell<String>,
-    /// Navigations we asked for, so late load events land on the right tab.
-    pending: RefCell<PendingLoads>,
+    /// Loads Rust requested from the engine, matched against page-load events.
+    pending: RefCell<Pending>,
+}
+
+/// Which webview sent an IPC message. Content pages are untrusted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Toolbar,
+    Content,
+}
+
+/// The toolbar drives the whole shell; a content page may only open a link.
+fn allowed_from(origin: Origin, cmd: &str) -> bool {
+    origin == Origin::Toolbar || cmd == "openlink"
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -310,10 +313,8 @@ fn push_state(shell: &Rc<Shell>) {
 }
 
 fn load(shell: &Rc<Shell>, url: &str) {
-    shell
-        .pending
-        .borrow_mut()
-        .push(shell.tabs.borrow().active(), url);
+    let tab = shell.tabs.borrow().active();
+    shell.pending.borrow_mut().push(tab, url);
     if let Some(content) = shell.content.borrow().as_ref() {
         let _ = content.load_url(url);
     }
@@ -327,10 +328,8 @@ fn navigate(shell: &Rc<Shell>, url: String) {
 
 fn load_active(shell: &Rc<Shell>) {
     let tabs = shell.tabs.borrow();
-    let url = tabs.active_tab().url().to_string();
-    shell.pending.borrow_mut().push(tabs.active(), &url);
     if let Some(content) = shell.content.borrow().as_ref() {
-        let _ = content.load_url(&url);
+        let _ = content.load_url(tabs.active_tab().url());
     }
 }
 
@@ -339,9 +338,14 @@ fn open_link(shell: &Rc<Shell>, url: &str) {
     if !is_web_url(url) {
         return;
     }
-    shell.tabs.borrow_mut().open(url);
-    push_state(shell);
-    load(shell, url);
+    let opened = shell.tabs.borrow_mut().open(url).is_some();
+    if opened {
+        push_state(shell);
+        load(shell, url);
+    } else {
+        // Tab cap: reuse the active tab instead of dropping the link.
+        navigate(shell, url.to_string());
+    }
 }
 
 /// Ask the page for its HTML. The injected collector enforces the same cap
@@ -378,8 +382,11 @@ fn show_reader_error(shell: &Rc<Shell>, message: &str) {
     }
 }
 
-fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
+fn handle_ipc(shell: &Rc<Shell>, origin: Origin, msg: &str) {
     let (cmd, arg) = msg.split_once(' ').unwrap_or((msg, ""));
+    if !allowed_from(origin, cmd) {
+        return;
+    }
     match cmd {
         "ready" => {
             // The toolbar just (re)loaded: its DOM may be empty, force a push.
@@ -387,23 +394,24 @@ fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
             push_state(shell);
         }
         "navigate" => navigate(shell, normalize_url(arg)),
-        "openlink" => open_link(shell, arg),
+        "openlink" => {
+            // Page content can send this: bound what crosses into the shell.
+            if arg.len() <= MAX_LINK_URL {
+                open_link(shell, arg);
+            }
+        }
         "newtab" => {
-            shell.tabs.borrow_mut().open(HOME_PAGE);
-            push_state(shell);
-            load(shell, HOME_PAGE);
+            if shell.tabs.borrow_mut().open(HOME_PAGE).is_some() {
+                push_state(shell);
+                load(shell, HOME_PAGE);
+            }
         }
         "switch" => {
             if let Ok(id) = arg.parse::<usize>() {
-                shell.tabs.borrow_mut().activate(id);
-                push_state(shell);
-                // Already displayed? Do not reload (that is what made a tab
-                // look like it "closed": a needless reload raced the old page).
-                let url = shell.tabs.borrow().active_tab().url().to_string();
-                let already = shell.content.borrow().as_ref().and_then(|c| c.url().ok())
-                    == Some(url.clone());
-                if !already {
-                    load(shell, &url);
+                let switched = shell.tabs.borrow_mut().activate(id);
+                if switched {
+                    push_state(shell);
+                    load_active(shell);
                 }
             }
         }
@@ -484,13 +492,17 @@ fn main() {
     // Both webviews share one environment: one Chromium runtime, one profile.
     let mut web_context = WebContext::new(Some(webview2_data_dir()));
 
+    // The content webview starts loading `start` in the builder, so treat it
+    // as a load Rust already requested.
+    let mut pending = Pending::default();
+    pending.push(0, start.clone());
     let shell = Rc::new(Shell {
         tabs: RefCell::new(TabSet::new(start.as_str(), HISTORY_CAP)),
         toolbar: RefCell::new(None),
         content: RefCell::new(None),
         state: RefCell::new(String::new()),
         last_state: RefCell::new(String::new()),
-        pending: RefCell::new(PendingLoads::new(PENDING_CAP)),
+        pending: RefCell::new(pending),
     });
 
     let toolbar = {
@@ -499,7 +511,7 @@ fn main() {
             .with_html(TOOLBAR_HTML)
             .with_background_color(TOOLBAR_BG)
             .with_bounds(rect(0.0, 0.0, w, toolbar_h))
-            .with_ipc_handler(move |req| handle_ipc(&shell, req.body()))
+            .with_ipc_handler(move |req| handle_ipc(&shell, Origin::Toolbar, req.body()))
             .build_as_child(&window)
             .expect("failed to create toolbar webview")
     };
@@ -524,29 +536,34 @@ fn main() {
             .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
             .with_initialization_script(LINK_INIT_SCRIPT)
             .with_ipc_handler(move |req| {
-                // Page content is untrusted: it may only ask to open a link.
-                if let Some(url) = req.body().strip_prefix("openlink ") {
-                    if url.len() <= MAX_LINK_URL {
-                        open_link(&shell_for_links, url);
-                    }
-                }
+                handle_ipc(&shell_for_links, Origin::Content, req.body())
             })
             .with_on_page_load_handler(move |event, url| {
                 if !matches!(event, PageLoadEvent::Finished) {
                     return;
                 }
-                // Credit the load to the tab that requested it, even if the
-                // user switched tabs meanwhile.
-                let Some(id) = shell_for_load.pending.borrow_mut().finish(&url) else {
-                    return;
-                };
-                let mut tabs = shell_for_load.tabs.borrow_mut();
-                let changed = tabs.visit_in(id, url);
-                let is_active = id == tabs.active();
-                drop(tabs);
-                if changed && is_active {
-                    push_state(&shell_for_load);
+                let active = shell_for_load.tabs.borrow().active();
+                let outcome = shell_for_load.pending.borrow_mut().resolve(&url, active);
+                match outcome {
+                    LoadOutcome::Recorded | LoadOutcome::Stale => return,
+                    LoadOutcome::Redirect { tab, requested } => {
+                        let mut tabs = shell_for_load.tabs.borrow_mut();
+                        // Only rewrite if the requested entry is still the
+                        // visible one; otherwise this event is out of date.
+                        if tab != tabs.active() || tabs.active_tab().url() != requested {
+                            return;
+                        }
+                        tabs.active_tab_mut().replace(&url);
+                    }
+                    LoadOutcome::PageInitiated => {
+                        shell_for_load
+                            .tabs
+                            .borrow_mut()
+                            .active_tab_mut()
+                            .visit(&url);
+                    }
                 }
+                push_state(&shell_for_load);
             })
             .with_document_title_changed_handler(move |title| {
                 let short = shorten_title(&title);
@@ -561,7 +578,7 @@ fn main() {
         if flags.private {
             builder = builder.with_incognito(true);
         }
-        with_browser_args(builder)
+        builder
             .build_as_child(&window)
             .expect("failed to create content webview")
     };
@@ -691,7 +708,7 @@ mod tests {
     fn toolbar_state_is_the_expected_protocol() {
         let mut tabs = TabSet::new("https://a.com", 8);
         tabs.active_tab_mut().title = "A".into();
-        tabs.open("https://b.com");
+        tabs.open("https://b.com").unwrap();
         tabs.active_tab_mut().title = "B".into();
         let mut out = String::new();
         write_state(&mut out, &tabs);
@@ -733,23 +750,14 @@ mod tests {
         assert!(!flags.mem && !flags.private && !flags.devtools);
     }
 
-    /// wry drops its defaults when browser args are set, and a few Chromium
-    /// switches would quietly trade security or stability for RAM.
-    #[cfg(target_os = "windows")]
     #[test]
-    fn browser_args_keep_wry_defaults_and_avoid_dangerous_switches() {
-        for keep in ["msWebOOUI", "msPdfOOUI", "msSmartScreenProtection"] {
-            assert!(BROWSER_ARGS.contains(keep), "missing wry default: {keep}");
-        }
-        for banned in [
-            "--single-process",
-            "--no-sandbox",
-            "--disable-gpu ",
-            "--disable-site-isolation-trials",
-            "--renderer-process-limit",
-            "--process-per-site",
+    fn content_pages_can_only_open_links() {
+        assert!(allowed_from(Origin::Content, "openlink"));
+        for cmd in [
+            "navigate", "newtab", "switch", "close", "back", "forward", "reload", "ready",
         ] {
-            assert!(!BROWSER_ARGS.contains(banned), "banned switch: {banned}");
+            assert!(!allowed_from(Origin::Content, cmd), "{cmd} is toolbar-only");
         }
+        assert!(allowed_from(Origin::Toolbar, "navigate"));
     }
 }

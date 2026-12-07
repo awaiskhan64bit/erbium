@@ -1,8 +1,6 @@
 //! Pure browser logic, no UI and no engine: URL handling, bounded history, tabs.
 //! Everything here is unit-testable without a window.
 
-use std::collections::VecDeque;
-
 pub const HOME_PAGE: &str = "https://www.google.com";
 pub const SEARCH_PREFIX: &str = "https://www.google.com/search?q=";
 
@@ -130,16 +128,36 @@ impl History {
         true
     }
 
+    /// Step back, or `None` at the oldest entry (the caller must not reload).
     pub fn back(&mut self) -> Option<&str> {
-        self.cursor = self.cursor.saturating_sub(1);
+        if self.cursor == 0 {
+            return None;
+        }
+        self.cursor -= 1;
         self.current()
     }
 
+    /// Step forward, or `None` at the newest entry (the caller must not reload).
     pub fn forward(&mut self) -> Option<&str> {
-        if self.cursor + 1 < self.entries.len() {
-            self.cursor += 1;
+        if self.cursor + 1 >= self.entries.len() {
+            return None;
         }
+        self.cursor += 1;
         self.current()
+    }
+
+    /// Rewrite the current entry, e.g. when a redirect lands on another URL.
+    pub fn replace_current(&mut self, url: impl AsRef<str>) {
+        let url = url.as_ref();
+        match self.entries.get_mut(self.cursor) {
+            Some(entry) => {
+                entry.clear();
+                entry.push_str(url);
+            }
+            None => {
+                self.visit(url);
+            }
+        }
     }
 
     pub fn current(&self) -> Option<&str> {
@@ -152,6 +170,52 @@ impl History {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// Loads Rust asked the engine for, oldest first: `(tab id, url)`.
+///
+/// Page-load events arrive for URLs Rust never requested (redirects) and for
+/// navigations that a newer load canceled, so every completion is matched here
+/// before it is allowed to touch the tab history.
+#[derive(Debug, Default)]
+pub struct Pending {
+    loads: Vec<(usize, String)>,
+}
+
+/// What a finished page load means for the tab model.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadOutcome {
+    /// Rust already recorded this URL before loading it; nothing to add.
+    Recorded,
+    /// The engine landed on another URL (redirect or normalization): replace
+    /// the entry Rust recorded for this tab instead of pushing a second one.
+    Redirect { tab: usize, requested: String },
+    /// Completion for a navigation whose tab is no longer active.
+    Stale,
+    /// A page-initiated navigation (link click, meta refresh, ...).
+    PageInitiated,
+}
+
+impl Pending {
+    pub fn push(&mut self, tab: usize, url: impl Into<String>) {
+        self.loads.push((tab, url.into()));
+    }
+
+    pub fn resolve(&mut self, url: &str, active: usize) -> LoadOutcome {
+        if let Some(pos) = self.loads.iter().position(|(_, u)| u.as_str() == url) {
+            // This load finished; every older one was superseded by it.
+            self.loads.drain(..=pos);
+            return LoadOutcome::Recorded;
+        }
+        match self.loads.first().cloned() {
+            Some((tab, requested)) if tab == active => {
+                self.loads.remove(0);
+                LoadOutcome::Redirect { tab, requested }
+            }
+            Some(_) => LoadOutcome::Stale,
+            None => LoadOutcome::PageInitiated,
+        }
     }
 }
 
@@ -181,6 +245,10 @@ impl Tab {
         self.history.visit(url)
     }
 
+    pub fn replace(&mut self, url: impl AsRef<str>) {
+        self.history.replace_current(url);
+    }
+
     pub fn back(&mut self) -> Option<&str> {
         self.history.back()
     }
@@ -208,14 +276,14 @@ impl TabSet {
         }
     }
 
-    /// Open a tab and make it active. Returns its id.
-    /// At TAB_CAP the set does not grow and the active id is returned.
-    pub fn open(&mut self, url: impl AsRef<str>) -> usize {
-        if self.tabs.len() < TAB_CAP {
-            self.tabs.push(Tab::new(url, self.cap));
-            self.active = self.tabs.len() - 1;
+    /// Open a tab and make it active. Returns its id, or `None` at [`TAB_CAP`].
+    pub fn open(&mut self, url: impl AsRef<str>) -> Option<usize> {
+        if self.tabs.len() >= TAB_CAP {
+            return None;
         }
-        self.active
+        self.tabs.push(Tab::new(url, self.cap));
+        self.active = self.tabs.len() - 1;
+        Some(self.active)
     }
 
     /// Close a tab. The last remaining tab is never closed.
@@ -234,9 +302,13 @@ impl TabSet {
         was_active
     }
 
-    pub fn activate(&mut self, id: usize) {
+    /// Activate a tab. Returns false for an out-of-range id.
+    pub fn activate(&mut self, id: usize) -> bool {
         if id < self.tabs.len() {
             self.active = id;
+            true
+        } else {
+            false
         }
     }
 
@@ -279,44 +351,6 @@ impl TabSet {
     }
 }
 
-/// Bounded FIFO of navigations the shell requested, so a late page-load event
-/// lands on the tab that requested it, not on whichever tab is active when it
-/// arrives (the "my tab just closed" bug).
-#[derive(Debug)]
-pub struct PendingLoads {
-    queue: VecDeque<(usize, String)>,
-    cap: usize,
-}
-
-impl PendingLoads {
-    pub fn new(cap: usize) -> Self {
-        Self {
-            queue: VecDeque::new(),
-            cap: cap.max(1),
-        }
-    }
-
-    pub fn push(&mut self, tab: usize, url: impl Into<String>) {
-        if self.queue.len() >= self.cap {
-            self.queue.pop_front();
-        }
-        self.queue.push_back((tab, url.into()));
-    }
-
-    /// Which tab a finished load belongs to. Exact URL matches win (redirect
-    /// chains leave several entries); otherwise the oldest request is used.
-    pub fn finish(&mut self, url: &str) -> Option<usize> {
-        if let Some(pos) = self.queue.iter().position(|(_, u)| u == url) {
-            return self.queue.remove(pos).map(|(tab, _)| tab);
-        }
-        self.queue.pop_front().map(|(tab, _)| tab)
-    }
-
-    pub fn len(&self) -> usize {
-        self.queue.len()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,9 +390,9 @@ mod tests {
         h.visit("https://a.com");
         h.visit("https://b.com");
         assert_eq!(h.back(), Some("https://a.com"));
-        assert_eq!(h.back(), Some("https://a.com"));
+        assert_eq!(h.back(), None);
         assert_eq!(h.forward(), Some("https://b.com"));
-        assert_eq!(h.forward(), Some("https://b.com"));
+        assert_eq!(h.forward(), None);
     }
 
     #[test]
@@ -382,7 +416,7 @@ mod tests {
         h.visit("https://d.com");
         assert_eq!(h.len(), 2);
         assert_eq!(h.current(), Some("https://d.com"));
-        assert_eq!(h.forward(), Some("https://d.com"));
+        assert_eq!(h.forward(), None);
     }
 
     #[test]
@@ -418,7 +452,7 @@ mod tests {
     #[test]
     fn opening_tabs_activates_the_new_one() {
         let mut t = TabSet::new("https://a.com", 8);
-        assert_eq!(t.open("https://b.com"), 1);
+        assert_eq!(t.open("https://b.com"), Some(1));
         assert_eq!(t.active(), 1);
         assert_eq!(t.active_tab().url(), "https://b.com");
         assert_eq!(t.len(), 2);
@@ -504,37 +538,52 @@ mod tests {
         }
         assert_eq!(t.len(), TAB_CAP);
         assert_eq!(t.active(), TAB_CAP - 1);
-        assert_eq!(t.open("https://overflow.com"), TAB_CAP - 1);
+        assert_eq!(t.open("https://overflow.com"), None);
         assert_eq!(t.len(), TAB_CAP);
     }
 
     #[test]
-    fn pending_loads_are_matched_in_order() {
-        let mut p = PendingLoads::new(8);
-        p.push(0, "https://a.com");
-        p.push(1, "https://b.com");
-        assert_eq!(p.finish("https://a.com"), Some(0));
-        assert_eq!(p.finish("https://b.com"), Some(1));
-        assert_eq!(p.finish("https://nothing.com"), None);
+    fn activating_an_unknown_tab_is_rejected() {
+        let mut t = TabSet::new("https://a.com", 8);
+        assert!(!t.activate(9));
+        assert_eq!(t.active(), 0);
     }
 
     #[test]
-    fn pending_loads_exact_match_beats_fifo() {
-        let mut p = PendingLoads::new(8);
-        p.push(0, "https://a.com");
-        p.push(1, "https://b.com");
-        // b finishes first (tab switch does not corrupt the old tab's entry)
-        assert_eq!(p.finish("https://b.com"), Some(1));
-        assert_eq!(p.finish("https://a.com"), Some(0));
+    fn replace_current_rewrites_the_visible_entry() {
+        let mut h = History::new(8);
+        h.visit("https://typed.com");
+        h.visit("https://other.com");
+        h.back();
+        h.replace_current("https://final.com");
+        assert_eq!(h.current(), Some("https://final.com"));
+        assert_eq!(h.forward(), Some("https://other.com"));
     }
 
     #[test]
-    fn pending_loads_are_bounded() {
-        let mut p = PendingLoads::new(2);
+    fn pending_matches_requested_redirected_and_stale_loads() {
+        let mut p = Pending::default();
+        p.push(0, "https://a.com");
+        assert_eq!(p.resolve("https://a.com", 0), LoadOutcome::Recorded);
+        assert_eq!(p.resolve("https://a.com", 0), LoadOutcome::PageInitiated);
+
+        p.push(0, "https://typed.com");
+        assert_eq!(
+            p.resolve("https://final.com", 0),
+            LoadOutcome::Redirect {
+                tab: 0,
+                requested: "https://typed.com".into()
+            }
+        );
+
+        // A completion for an older load must not become a redirect of the
+        // newer one that superseded it.
         p.push(0, "https://a.com");
         p.push(1, "https://b.com");
-        p.push(2, "https://c.com");
-        assert_eq!(p.len(), 2);
-        assert_eq!(p.finish("https://a.com"), Some(1)); // oldest dropped, fifo fallback
+        assert_eq!(p.resolve("https://a.com", 1), LoadOutcome::Recorded);
+        assert_eq!(p.resolve("https://b.com", 1), LoadOutcome::Recorded);
+
+        p.push(0, "https://a.com");
+        assert_eq!(p.resolve("https://elsewhere.com", 1), LoadOutcome::Stale);
     }
 }

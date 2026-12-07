@@ -95,16 +95,28 @@ send('ready');
 /// become IPC messages, and Rust decides whether to open them as tabs.
 pub const LINK_INIT_SCRIPT: &str = r#"
 (() => {
-  const open = url => { try { window.ipc.postMessage('openlink ' + url); } catch (e) {} };
+  const schedule = window.setTimeout.bind(window);
+  let gesture = false; // true while a click the user made is dispatched
+  const open = url => {
+    try { window.ipc.postMessage('openlink ' + url); return true; } catch (e) { return false; }
+  };
   addEventListener('click', e => {
+    gesture = e.isTrusted;
+    schedule(() => { gesture = false; }, 0);
+    if (!e.isTrusted) return; // scripted clicks must not open tabs
     const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
     if (!a) return;
     if (a.target === '_blank' || e.ctrlKey || e.metaKey || e.shiftKey) {
-      e.preventDefault();
-      open(a.href);
+      if (!/^https?:/i.test(a.href)) return; // let the engine handle mailto:, javascript:, ...
+      if (open(a.href)) e.preventDefault(); // only swallow the click if Rust can act on it
     }
   }, true);
-  window.open = url => { if (url) open(String(url)); return null; };
+  // Popups stay blocked, and a page that calls window.open on load must not
+  // open tabs forever: forward it only from a click the user made.
+  window.open = url => {
+    if (url && gesture) open(String(url));
+    return null;
+  };
   if (window.top === window) {
     window.__erbiumReader = cap => {
       try {
