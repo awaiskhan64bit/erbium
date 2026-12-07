@@ -30,7 +30,7 @@ use tao::window::WindowBuilder;
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 use browser::{
-    is_web_url, normalize_url, shorten_title, TabSet, HISTORY_CAP, HOME_PAGE,
+    is_web_url, normalize_url, shorten_title, PendingLoads, TabSet, HISTORY_CAP, HOME_PAGE,
 };
 use ui::{reader_error_script, reader_overlay_script, LINK_INIT_SCRIPT, TOOLBAR_HTML};
 
@@ -45,6 +45,9 @@ const CONTENT_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
 
 /// Page content may only ask to open a link, and only a sane-sized one.
 const MAX_LINK_URL: usize = 64 * 1024;
+
+/// How many in-flight navigations the shell remembers for event matching.
+const PENDING_CAP: usize = 64;
 
 /// Chromium runtime switches that trim RAM and background work. Both WebViews
 /// share one WebView2 environment, so both pass this identical string: wry
@@ -127,6 +130,8 @@ struct Shell {
     state: RefCell<String>,
     /// Last JS sent to the toolbar; identical states are not re-sent.
     last_state: RefCell<String>,
+    /// Navigations we asked for, so late load events land on the right tab.
+    pending: RefCell<PendingLoads>,
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
@@ -305,6 +310,10 @@ fn push_state(shell: &Rc<Shell>) {
 }
 
 fn load(shell: &Rc<Shell>, url: &str) {
+    shell
+        .pending
+        .borrow_mut()
+        .push(shell.tabs.borrow().active(), url);
     if let Some(content) = shell.content.borrow().as_ref() {
         let _ = content.load_url(url);
     }
@@ -318,8 +327,10 @@ fn navigate(shell: &Rc<Shell>, url: String) {
 
 fn load_active(shell: &Rc<Shell>) {
     let tabs = shell.tabs.borrow();
+    let url = tabs.active_tab().url().to_string();
+    shell.pending.borrow_mut().push(tabs.active(), &url);
     if let Some(content) = shell.content.borrow().as_ref() {
-        let _ = content.load_url(tabs.active_tab().url());
+        let _ = content.load_url(&url);
     }
 }
 
@@ -386,7 +397,14 @@ fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
             if let Ok(id) = arg.parse::<usize>() {
                 shell.tabs.borrow_mut().activate(id);
                 push_state(shell);
-                load_active(shell);
+                // Already displayed? Do not reload (that is what made a tab
+                // look like it "closed": a needless reload raced the old page).
+                let url = shell.tabs.borrow().active_tab().url().to_string();
+                let already = shell.content.borrow().as_ref().and_then(|c| c.url().ok())
+                    == Some(url.clone());
+                if !already {
+                    load(shell, &url);
+                }
             }
         }
         "close" => {
@@ -417,6 +435,7 @@ fn handle_ipc(shell: &Rc<Shell>, msg: &str) {
                 let _ = content.reload();
             }
         }
+        "home" => navigate(shell, HOME_PAGE.to_string()),
         "reader" => request_reader(shell),
         "readerhtml" => show_reader(shell, arg),
         "readererror" => show_reader_error(shell, arg),
@@ -471,6 +490,7 @@ fn main() {
         content: RefCell::new(None),
         state: RefCell::new(String::new()),
         last_state: RefCell::new(String::new()),
+        pending: RefCell::new(PendingLoads::new(PENDING_CAP)),
     });
 
     let toolbar = {
@@ -515,12 +535,16 @@ fn main() {
                 if !matches!(event, PageLoadEvent::Finished) {
                     return;
                 }
-                let changed = shell_for_load
-                    .tabs
-                    .borrow_mut()
-                    .active_tab_mut()
-                    .visit(url);
-                if changed {
+                // Credit the load to the tab that requested it, even if the
+                // user switched tabs meanwhile.
+                let Some(id) = shell_for_load.pending.borrow_mut().finish(&url) else {
+                    return;
+                };
+                let mut tabs = shell_for_load.tabs.borrow_mut();
+                let changed = tabs.visit_in(id, url);
+                let is_active = id == tabs.active();
+                drop(tabs);
+                if changed && is_active {
                     push_state(&shell_for_load);
                 }
             })

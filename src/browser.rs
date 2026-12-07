@@ -1,6 +1,8 @@
 //! Pure browser logic, no UI and no engine: URL handling, bounded history, tabs.
 //! Everything here is unit-testable without a window.
 
+use std::collections::VecDeque;
+
 pub const HOME_PAGE: &str = "https://www.google.com";
 pub const SEARCH_PREFIX: &str = "https://www.google.com/search?q=";
 
@@ -250,6 +252,20 @@ impl TabSet {
         &self.tabs
     }
 
+    /// Record a URL in a specific tab's history without changing the active
+    /// tab. This is how a late page-load event lands on the right tab.
+    pub fn visit_in(&mut self, id: usize, url: impl AsRef<str>) -> bool {
+        match self.tabs.get_mut(id) {
+            Some(tab) => tab.visit(url),
+            None => false,
+        }
+    }
+
+    /// Current URL of a tab, without touching the active tab.
+    pub fn url_of(&self, id: usize) -> Option<&str> {
+        self.tabs.get(id).map(Tab::url)
+    }
+
     pub fn active(&self) -> usize {
         self.active
     }
@@ -260,6 +276,44 @@ impl TabSet {
 
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
+    }
+}
+
+/// Bounded FIFO of navigations the shell requested, so a late page-load event
+/// lands on the tab that requested it, not on whichever tab is active when it
+/// arrives (the "my tab just closed" bug).
+#[derive(Debug)]
+pub struct PendingLoads {
+    queue: VecDeque<(usize, String)>,
+    cap: usize,
+}
+
+impl PendingLoads {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn push(&mut self, tab: usize, url: impl Into<String>) {
+        if self.queue.len() >= self.cap {
+            self.queue.pop_front();
+        }
+        self.queue.push_back((tab, url.into()));
+    }
+
+    /// Which tab a finished load belongs to. Exact URL matches win (redirect
+    /// chains leave several entries); otherwise the oldest request is used.
+    pub fn finish(&mut self, url: &str) -> Option<usize> {
+        if let Some(pos) = self.queue.iter().position(|(_, u)| u == url) {
+            return self.queue.remove(pos).map(|(tab, _)| tab);
+        }
+        self.queue.pop_front().map(|(tab, _)| tab)
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
     }
 }
 
@@ -452,5 +506,35 @@ mod tests {
         assert_eq!(t.active(), TAB_CAP - 1);
         assert_eq!(t.open("https://overflow.com"), TAB_CAP - 1);
         assert_eq!(t.len(), TAB_CAP);
+    }
+
+    #[test]
+    fn pending_loads_are_matched_in_order() {
+        let mut p = PendingLoads::new(8);
+        p.push(0, "https://a.com");
+        p.push(1, "https://b.com");
+        assert_eq!(p.finish("https://a.com"), Some(0));
+        assert_eq!(p.finish("https://b.com"), Some(1));
+        assert_eq!(p.finish("https://nothing.com"), None);
+    }
+
+    #[test]
+    fn pending_loads_exact_match_beats_fifo() {
+        let mut p = PendingLoads::new(8);
+        p.push(0, "https://a.com");
+        p.push(1, "https://b.com");
+        // b finishes first (tab switch does not corrupt the old tab's entry)
+        assert_eq!(p.finish("https://b.com"), Some(1));
+        assert_eq!(p.finish("https://a.com"), Some(0));
+    }
+
+    #[test]
+    fn pending_loads_are_bounded() {
+        let mut p = PendingLoads::new(2);
+        p.push(0, "https://a.com");
+        p.push(1, "https://b.com");
+        p.push(2, "https://c.com");
+        assert_eq!(p.len(), 2);
+        assert_eq!(p.finish("https://a.com"), Some(1)); // oldest dropped, fifo fallback
     }
 }

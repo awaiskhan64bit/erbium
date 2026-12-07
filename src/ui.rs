@@ -38,6 +38,7 @@ body { font: 12px system-ui, sans-serif; background: #1b1b1d; color: #e6e6e6; ov
 </style></head><body>
 <div id="tabs"></div>
 <div id="bar">
+  <button id="home" title="Home">&#8962;</button>
   <button id="back" title="Back">&#8592;</button>
   <button id="fwd" title="Forward">&#8594;</button>
   <button id="reload" title="Reload">&#8635;</button>
@@ -48,6 +49,7 @@ body { font: 12px system-ui, sans-serif; background: #1b1b1d; color: #e6e6e6; ov
 const send = m => window.ipc && window.ipc.postMessage(m);
 const tabsEl = document.getElementById('tabs');
 const addr = document.getElementById('addr');
+document.getElementById('home').onclick = () => send('home');
 document.getElementById('back').onclick = () => send('back');
 document.getElementById('fwd').onclick = () => send('forward');
 document.getElementById('reload').onclick = () => send('reload');
